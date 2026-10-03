@@ -596,8 +596,19 @@ def _inspect_labels(kind: str, resource_id: str, runner: Callable[..., subproces
     docker_kind = "container" if kind == "container" else kind
     result = runner(["docker", docker_kind, "inspect", resource_id], timeout=10, check=False)
     if result.returncode:
-        combined = f"{result.stdout}\n{result.stderr}"
-        if re.search(r"no such|not found", combined, re.I):
+        # Only a complete, resource-specific Docker diagnostic proves absence.
+        # Transport errors can also contain "no such" (e.g. a missing socket).
+        missing = {
+            "container": {f"No such container: {resource_id}"},
+            "network": {f"No such network: {resource_id}", f"network {resource_id} not found"},
+            "volume": {f"No such volume: {resource_id}", f"get {resource_id}: no such volume"},
+        }.get(kind, set())
+        diagnostics = {prefix + message[:1].lower() + message[1:]
+                       for prefix in ("Error: ", "error: ", "Error response from daemon: ", "error response from daemon: ")
+                       for message in missing}
+        diagnostics.update(prefix + message for prefix in ("Error: ", "Error response from daemon: ")
+                           for message in missing)
+        if result.stdout.strip() in {"", "[]"} and result.stderr.strip() in diagnostics:
             return None
         raise CommandError(["docker", docker_kind, "inspect", resource_id], result.returncode, result.stdout, result.stderr)
     parsed = json.loads(result.stdout)[0]

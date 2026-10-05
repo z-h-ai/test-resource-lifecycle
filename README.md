@@ -31,3 +31,8 @@ or cancellation calls `trl session close --context <path> --owner-pid <superviso
 After supervisor loss, the existing `trl sweep` reclaims only provably dead owners, using
 the same adapters and protected recovery environment. Unknown identities or missing recovery
 files are preserved. Successful close removes credentials and retains audit evidence.
+
+Candidate 1.2.0rc1: `session open --no-deadline` explicitly creates a session
+with `deadline_at: null` and `time_policy_version: 1`. Owner host/PID/birth,
+close, cancellation and dead-owner recovery are unchanged. `trl run` retains
+its per-command timeout. Historical sessions retain their recorded deadline.

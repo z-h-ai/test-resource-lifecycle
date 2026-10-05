@@ -30,3 +30,12 @@ Each adopter tracks `.test-resource-lifecycle.json`, `.test-resource-lifecycle.l
 Supported adapters are `postgresql`, `docker_compose`, `services`, `filesystem`, `http`, and `sql_file`. Commands are argv arrays; inline cleanup shell is rejected. Filesystem and SQL paths must stay inside the repository, filesystem paths must contain `${TRL_RUN_ID}`, and database identifiers use a strict identifier grammar.
 
 Compose files must apply every `TRL_LABEL_*` environment value supplied by `trl` to their containers, networks, and volumes. This makes a missing label a fail-closed preservation event.
+
+## Candidate session time authority
+
+In 1.2.0rc1, `session open` requires exactly one of `--deadline-at` and
+`--no-deadline`. The latter stores `deadline_at: null`, `time_policy_version: 1`
+and `time_policy: progress`. No lease renewal or watchdog is added. Historical
+unversioned contexts retain their recorded deadline. Resource ownership, close,
+explicit cancellation and dead-owner recovery use the existing ledger and exact
+host/PID/birth checks. Profile `timeout_seconds` still bounds `trl run` commands.

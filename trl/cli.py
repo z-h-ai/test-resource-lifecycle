@@ -218,7 +218,7 @@ def session_command(args):
     if args.action == "open":
         _print(open_session(read_json(Path(args.config)), args.profile,
                             args.workdir or str(Path(args.config).resolve().parent),
-                            args.attempt, owner, args.deadline_at, response_path=args.response_file))
+                            args.attempt, owner, args.deadline_at, response_path=args.response_file, no_deadline=args.no_deadline))
         return 0
     code, report = close_session(args.context, owner, args.exit_code)
     _print(report)
@@ -254,7 +254,9 @@ def parser() -> argparse.ArgumentParser:
             entry.add_argument("--profile", required=True)
             entry.add_argument("--workdir")
             entry.add_argument("--attempt", required=True)
-            entry.add_argument("--deadline-at", required=True)
+            timing = entry.add_mutually_exclusive_group(required=True)
+            timing.add_argument("--deadline-at")
+            timing.add_argument("--no-deadline", action="store_true", help="session has no time deadline; exact owner lifecycle still applies")
             entry.add_argument("--response-file")
         if action == "close":
             entry.add_argument("--exit-code", type=int, default=0)

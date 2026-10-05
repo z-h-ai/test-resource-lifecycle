@@ -31,14 +31,19 @@ def verify_owner(owner, host):
         raise ValueError("owner identity changed")
 
 
-def open_session(config, profile, workdir, attempt, owner, deadline_at, state_root=None, response_path=None):
-    if deadline(deadline_at) <= datetime.now(timezone.utc):
+def open_session(config, profile, workdir, attempt, owner, deadline_at, state_root=None, response_path=None, *, no_deadline=False):
+    if no_deadline and deadline_at is not None:
+        raise ValueError("no-deadline mode cannot contain a deadline")
+    if deadline_at is None and not no_deadline:
+        raise ValueError("session requires explicit no-deadline mode or a deadline")
+    if deadline_at is not None and deadline(deadline_at) <= datetime.now(timezone.utc):
         raise ValueError("authorized session deadline has expired")
     lifecycle = Lifecycle(config, profile, Path(workdir), attempt, state_root)
     verify_owner(owner, lifecycle.host_id)
     lifecycle.owner = dict(owner)
     lifecycle.context.update(owner=lifecycle.owner, execution_protocol="agent-v1",
                              attempt_id=attempt, deadline_at=deadline_at)
+    lifecycle.context.update(time_policy_version=1, time_policy="progress" if no_deadline else "bounded")
     # The command timeout remains a trl run policy, never an environment lease.
     lifecycle.context["lifecycle_mode"] = "session"
     lifecycle.paths.global_dir.mkdir(parents=True, exist_ok=False)
@@ -110,7 +115,9 @@ def status_session(context_path, state_root=None):
             "owner": context["owner"], "owner_alive": alive,
             "status": "closed" if context.get("session_status") == "closed" else context.get("session_status", "preparing") if alive else "recovery_required",
             "deadline_at": context["deadline_at"],
-            "deadline_expired": deadline(context["deadline_at"]) <= datetime.now(timezone.utc),
+            "deadline_expired": (deadline(context["deadline_at"]) <= datetime.now(timezone.utc)
+                                 if context["deadline_at"] is not None else False),
+            "time_policy_version": context.get("time_policy_version"), "time_policy": context.get("time_policy"),
             "resources": ledger["resources"], "context": str(paths.global_dir / "run-context.json")}
 
 

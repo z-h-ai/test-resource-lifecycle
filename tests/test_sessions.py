@@ -11,7 +11,7 @@ from trl.session import open_session, close_session, status_session
 
 
 class Sessions(unittest.TestCase):
-    def test_parallel_close_and_readonly_observation_after_command_timeout(self):
+    def test_bounded_parallel_close_and_readonly_observation(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
             state = root / 'state'
@@ -26,6 +26,38 @@ class Sessions(unittest.TestCase):
                 @classmethod
                 def now(cls, tz=None):
                     return datetime.now(tz) + timedelta(hours=2)
+            with patch('trl.session.datetime', Future):
+                self.assertEqual(status_session(a['context'], state)['status'], 'open')
+            self.assertEqual(Path(a['context']).read_bytes(), before)
+            private = Path(a['environment_file'])
+            self.assertEqual(private.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(close_session(a['context'], owner, state_root=state)[0], 0)
+            self.assertFalse(private.exists())
+            self.assertEqual(status_session(a['context'], state)['status'], 'closed')
+            self.assertEqual(close_session(a['context'], owner, state_root=state)[0], 0)
+            self.assertTrue((root / '.tmp/b').exists())
+            self.assertEqual(status_session(b['context'], state)['status'], 'open')
+            self.assertEqual(close_session(b['context'], owner, state_root=state)[0], 0)
+            self.assertFalse((root / '.tmp/a').exists())
+            self.assertFalse((root / '.tmp/b').exists())
+
+
+    def test_parallel_close_and_readonly_observation_after_command_timeout(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            state = root / 'state'
+            owner = dict(pid=os.getpid(), process_birth=process_birth(os.getpid()), host_id=stable_host_id(state))
+            config = {'policy_version': 1, 'repository_id': 'session-test', 'profiles': {'e2e': {
+                'timeout_seconds': 1, 'resources': {'filesystem': [{'name': 'data', 'path': '.tmp/${TRL_RUN_ID}'}]}}}}
+            end = None
+            a = open_session(config, 'e2e', root, 'a', owner, end, state, no_deadline=True)
+            b = open_session(config, 'e2e', root, 'b', owner, end, state, no_deadline=True)
+            self.assertIsNone(json.loads(Path(a['context']).read_text())['deadline_at'])
+            before = Path(a['context']).read_bytes()
+            class Future(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return datetime.now(tz) + timedelta(days=8)
             with patch('trl.session.datetime', Future):
                 self.assertEqual(status_session(a['context'], state)['status'], 'open')
             self.assertEqual(Path(a['context']).read_bytes(), before)
@@ -65,7 +97,7 @@ class Sessions(unittest.TestCase):
                 'filesystem': [{'name': 'data', 'path': '.tmp/${TRL_RUN_ID}'}]}}}}
             try:
                 opened = open_session(config, 'e2e', root, 'crash', owner,
-                    (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(), state)
+                    None, state, no_deadline=True)
             finally:
                 process.kill(); process.wait()
             outcome = sweep_ledgers(repository_id='session-crash', all_repos=False, immediate=True, state_root=state)
@@ -193,6 +225,11 @@ class Sessions(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get('TRL_DOCKER_INTEGRATION') == '1', 'requires Docker')
     def test_two_postgresql_sessions_preserve_peer_database_and_accounts(self):
+        for no_deadline in (False, True):
+            with self.subTest(no_deadline=no_deadline):
+                self.check_two_postgresql_sessions(no_deadline)
+
+    def check_two_postgresql_sessions(self, no_deadline):
         import subprocess
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw); state = root / 'state'
@@ -208,7 +245,8 @@ class Sessions(unittest.TestCase):
             try:
                 for name in ('a', 'b'):
                     session = open_session(config, 'e2e', root, name, owner,
-                        (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(), state)
+                        None if no_deadline else (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
+                        state, no_deadline=no_deadline)
                     sessions.append(session)
                     sql(session, "CREATE TABLE actors (name text); INSERT INTO actors VALUES ('" + name + "');")
                 values = [json.loads(Path(s['environment_file']).read_text())['environment']['DATABASE_URL'] for s in sessions]
@@ -222,3 +260,18 @@ class Sessions(unittest.TestCase):
                     close_session(session['context'], owner, state_root=state)
 
 if __name__ == '__main__': unittest.main()
+
+
+class SessionTimeAuthority(unittest.TestCase):
+    def test_absent_deadline_requires_explicit_mode_and_conflicting_modes_reject(self):
+        with self.assertRaisesRegex(ValueError, 'explicit'):
+            open_session({}, 'x', '.', 'missing', {}, None)
+        with self.assertRaisesRegex(ValueError, 'cannot contain'):
+            open_session({}, 'x', '.', 'conflict', {}, '2099-01-01T00:00:00Z', no_deadline=True)
+
+    def test_cli_capability(self):
+        from trl.cli import parser
+        args = parser().parse_args(['session', 'open', '--profile', 'e2e', '--attempt', 'x',
+                                    '--owner-pid', str(os.getpid()), '--no-deadline'])
+        self.assertTrue(args.no_deadline)
+        self.assertIsNone(args.deadline_at)

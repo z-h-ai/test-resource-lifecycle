@@ -40,6 +40,13 @@ SECRET_RE = re.compile(
 PG_SETTING_KEY_RE = re.compile(r"^[a-z][a-z0-9_.]{0,62}$")
 PG_SETTING_VALUE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+/:%-]{0,127}$")
 POSIX_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+# Native mode owns these server controls: listen address, port and socket are
+# fixed to the managed TCP binding, and the file paths keep the cleanup
+# contract intact. Docker mode is unaffected (the container owns its config).
+NATIVE_RESERVED_SETTINGS = {
+    "listen_addresses", "port", "unix_socket_directories", "data_directory",
+    "config_file", "hba_file", "external_pid_file",
+}
 TERMINAL_RESOURCE_STATES = {"removed", "already_absent"}
 
 
@@ -292,6 +299,10 @@ def _validate_resource(kind: str, entry: Any, label: str) -> None:
                     raise ValueError(f"{label}.settings keys must be lowercase PostgreSQL parameter names")
                 if not isinstance(value, str) or not PG_SETTING_VALUE_RE.fullmatch(value):
                     raise ValueError(f"{label}.settings values must match the safe parameter grammar")
+            if mode == "native":
+                reserved = sorted(set(settings) & NATIVE_RESERVED_SETTINGS)
+                if reserved:
+                    raise ValueError(f"{label}.settings must not override native binding controls: {', '.join(reserved)}")
     elif kind == "docker_compose":
         allowed = {"name", "file", "services", "environment", "remove_volumes"}
         if set(entry) - allowed:

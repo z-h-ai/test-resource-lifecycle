@@ -58,6 +58,18 @@ class ContractTests(unittest.TestCase):
     def test_settings_must_be_a_non_empty_object(self):
         with self.assertRaisesRegex(ValueError, "non-empty object"):
             validate_config(self.postgresql(settings={}), "unit")
+
+    def test_native_mode_rejects_binding_override_settings(self):
+        # Native mode owns the listen address, port, socket and file paths:
+        # letting settings override them would break the managed binding and
+        # the cleanup contract.
+        for key in ("listen_addresses", "port", "unix_socket_directories", "data_directory", "config_file", "hba_file", "external_pid_file"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "native binding controls"):
+                validate_config(self.postgresql(mode="native", settings={key: "5433"}), "unit")
+
+    def test_docker_mode_still_accepts_binding_settings(self):
+        validate_config(self.postgresql(settings={"listen_addresses": "127.0.0.1", "port": "5433"}), "unit")
+        validate_config(self.postgresql(mode="docker", settings={"unix_socket_directories": "tmp"}), "unit")
         with self.assertRaisesRegex(ValueError, "non-empty object"):
             validate_config(self.postgresql(settings=["fsync=off"]), "unit")
         with self.assertRaisesRegex(ValueError, "safe parameter grammar"):

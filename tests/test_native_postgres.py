@@ -636,6 +636,8 @@ class NativeLedgerContractTests(unittest.TestCase):
             "trl.core.process_birth", return_value=f"v2:{'a' * 64}",
         ), patch("trl.core.subprocess.Popen", side_effect=fake_popen):
             root = Path(raw)
+            # Under a root container the traversal check applies here too.
+            root.chmod(0o755)
             lifecycle = Lifecycle(config, "test", root, "ledger-contract", root / "state", command_runner=respond)
             lifecycle.prepare()
             code, report = lifecycle.cleanup(0, None)

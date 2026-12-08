@@ -1070,11 +1070,28 @@ def sweep_ledgers(
         except (ValueError, KeyError, TypeError) as exc:
             outcomes.append({"ledger": str(ledger_path), "result": "preserved_invalid_ledger", "error": redact(exc)})
             continue
+        resources = ledger.get("resources")
+        if context.get("lifecycle_mode") != "session" and (
+            not isinstance(resources, list)
+            or not all(
+                isinstance(item, dict)
+                and isinstance(item.get("kind"), str) and bool(item.get("kind"))
+                and isinstance(item.get("id"), str) and bool(item.get("id"))
+                for item in resources
+            )
+        ):
+            # A malformed resources array must not abort the whole sweep (and
+            # must never be "cleaned"); preserve the ledger untouched.
+            outcomes.append({
+                "ledger": str(ledger_path), "result": "preserved_invalid_ledger",
+                "error": "resources must be an array of objects with string kind and id",
+            })
+            continue
         # Every resource already carries a terminal state written by TRL itself,
         # so there is nothing this host could clean: skip without any Docker
         # probe. Session ledgers keep their dedicated close/recovery path.
         if context.get("lifecycle_mode") != "session" and all(
-            item.get("state") in TERMINAL_RESOURCE_STATES for item in ledger.get("resources", [])
+            item.get("state") in TERMINAL_RESOURCE_STATES for item in resources
         ):
             outcomes.append({"ledger": str(ledger_path), "result": "already_swept"})
             continue
@@ -1118,7 +1135,7 @@ def sweep_ledgers(
             continue
         deadline = time.monotonic() + 120
         actions = []
-        for item in reversed(ledger.get("resources", [])):
+        for item in reversed(resources):
             action = cleanup_ledger_resource(item, context, deadline)
             actions.append(action)
             item["state"] = action["result"]

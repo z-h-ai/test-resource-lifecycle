@@ -296,6 +296,41 @@ class SweepLedgerTests(unittest.TestCase):
             self.assertEqual([o["result"] for o in outcomes], ["preserved_missing_session_private"])
             cleanup.assert_not_called()
 
+    def test_malformed_resources_are_preserved_and_sweep_survives(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            cases = {}
+            cases["dict"] = self.write_ledger(root, "bad-shape", {"0": {"kind": "container"}}, docker_context="none")
+            cases["items"] = self.write_ledger(root, "bad-items", [{"state": "created"}, "junk"], docker_context="none")
+            cases["string"] = self.write_ledger(root, "bad-type", "not-a-list", docker_context="none")
+            originals = {name: path.read_text() for name, path in cases.items()}
+            with patch("trl.core.cleanup_ledger_resource") as cleanup, patch(
+                "trl.core.docker_context_hash",
+            ) as context_hash:
+                outcomes = self.sweep(root)
+            self.assertEqual(
+                sorted(o["result"] for o in outcomes), ["preserved_invalid_ledger"] * 3,
+                "a malformed resources array must not abort the sweep",
+            )
+            cleanup.assert_not_called()
+            context_hash.assert_not_called()
+            for name, path in cases.items():
+                self.assertEqual(path.read_text(), originals[name], "the malformed ledger must be preserved unchanged")
+
+    def test_malformed_resources_are_preserved_regardless_of_owner_liveness(self):
+        live_owner = {"pid": os.getpid(), "host_id": "h", "process_birth": process_birth(os.getpid())}
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            alive = self.write_ledger(root, "bad-alive", {"0": {}}, docker_context="none", owner=live_owner)
+            dead = self.write_ledger(root, "bad-dead", [{"kind": "container"}], docker_context="none", owner=dead_owner())
+            alive_before, dead_before = alive.read_text(), dead.read_text()
+            outcomes = self.sweep(root)  # no mocks: the sweep must not raise
+            self.assertEqual(
+                sorted(o["result"] for o in outcomes), ["preserved_invalid_ledger", "preserved_invalid_ledger"],
+            )
+            self.assertEqual(alive.read_text(), alive_before)
+            self.assertEqual(dead.read_text(), dead_before)
+
 
 class PostgresSettingsTests(unittest.TestCase):
     def config(self, entry):

@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from trl.core import Lifecycle, cleanup_ledger_resource, owner_alive, process_birth, sweep_ledgers
+from trl.core import EXIT_INFRASTRUCTURE, Lifecycle, cleanup_ledger_resource, owner_alive, process_birth, sweep_ledgers
 
 
 class LifecycleTests(unittest.TestCase):
@@ -506,7 +506,7 @@ class NativePostgresMockTests(unittest.TestCase):
         ), patch("trl.core.os.chown"):
             root = Path(raw)
             lifecycle = Lifecycle(self.config(self.entry()), "test", root, "run-root-missing", root / "state", command_runner=runner)
-            with self.assertRaisesRegex(RuntimeError, "runuser or su"):
+            with self.assertRaisesRegex(RuntimeError, "runuser, setpriv, or su"):
                 lifecycle.prepare()
         runner.assert_not_called()
 
@@ -531,8 +531,34 @@ class NativePostgresMockTests(unittest.TestCase):
                 continue  # read-only readiness probe; a client needs no drop
             self.assertEqual(argv[:4], ["/usr/sbin/runuser", "-u", "postgres", "--"], argv)
         spawn_argv = popen.call_args.args[0]
-        self.assertEqual(spawn_argv[:4], ["/usr/sbin/runuser", "-u", "postgres", "--"])
-        self.assertEqual(spawn_argv[4], "/usr/bin/postgres")
+        postgres_at = spawn_argv.index("/usr/bin/postgres")
+        self.assertEqual(
+            spawn_argv[postgres_at - 4:postgres_at],
+            ["/usr/sbin/runuser", "-u", "postgres", "--"],
+        )
+
+    def test_root_falls_back_to_setpriv_before_su(self):
+        runner = self.runner_mock()
+        with tempfile.TemporaryDirectory() as raw, patch(
+            "trl.core.process_birth", return_value=f"v2:{'a' * 64}",
+        ), patch("trl.core.os.geteuid", return_value=0), patch(
+            "trl.core.pwd.getpwnam", return_value=Mock(pw_uid=501, pw_gid=20),
+        ), patch("trl.core.os.chown"), patch(
+            "trl.core.shutil.which", side_effect=lambda name: {
+                **NATIVE_BINARIES, "setpriv": "/usr/bin/setpriv", "su": "/bin/su",
+            }.get(name),
+        ), patch("trl.core.subprocess.Popen") as popen:
+            fake_process = popen.return_value
+            fake_process.pid = 4242
+            fake_process.poll = Mock(return_value=None)
+            root = Path(raw)
+            lifecycle = Lifecycle(self.config(self.entry()), "test", root, "run-setpriv", root / "state", command_runner=runner)
+            lifecycle.prepare()
+        spawn_argv = popen.call_args.args[0]
+        postgres_at = spawn_argv.index("/usr/bin/postgres")
+        self.assertEqual(spawn_argv[postgres_at - 7:postgres_at], [
+            "/usr/bin/setpriv", "--reuid", "501", "--regid", "20", "--clear-groups", "--",
+        ])
 
     def test_root_falls_back_to_su_with_quoted_argv(self):
         runner = self.runner_mock()
@@ -552,8 +578,9 @@ class NativePostgresMockTests(unittest.TestCase):
             lifecycle = Lifecycle(self.config(self.entry(native_user="pg-test")), "test", root, "run-su", root / "state", command_runner=runner)
             lifecycle.prepare()
         spawn_argv = popen.call_args.args[0]
-        self.assertEqual(spawn_argv[:5], ["/bin/su", "-s", "/bin/sh", "pg-test", "-c"])
-        self.assertTrue(spawn_argv[5].startswith("exec /usr/bin/postgres "))
+        su_at = spawn_argv.index("/bin/su")
+        self.assertEqual(spawn_argv[su_at:su_at + 5], ["/bin/su", "-s", "/bin/sh", "pg-test", "-c"])
+        self.assertTrue(spawn_argv[su_at + 5].startswith("exec /usr/bin/postgres "))
 
     def test_pwfile_is_0600_only_on_disk_and_never_on_a_command_line(self):
         observed = {}
@@ -622,6 +649,76 @@ class NativePostgresMockTests(unittest.TestCase):
                 "only the data dir and pwfile are handed over; never the run directory",
             )
             self.assertNotEqual(str(lifecycle.paths.global_dir), str(data_dir))
+
+    def test_failed_startup_kills_the_server_that_outlives_the_launcher(self):
+        # The launcher pid recorded in the ledger is not necessarily the
+        # server pid: a privilege-dropping launcher can leave the server in a
+        # session of its own. A failed startup must still reap it, or a later
+        # cleanup would truthfully report already_absent over a leak.
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            real_popen = subprocess.Popen
+            holder = {}
+            launcher_script = root / "launcher.py"
+            launcher_script.write_text(
+                "import subprocess, sys, time\n"
+                "server = subprocess.Popen([sys.executable, sys.argv[2]], start_new_session=True)\n"
+                "with open(sys.argv[1], 'w') as handle:\n"
+                "    handle.write(str(server.pid) + '\\n')\n"
+                "time.sleep(1)\n",
+                encoding="utf-8",
+            )
+            server_script = root / "server.py"
+            server_script.write_text("import time\ntime.sleep(120)\n", encoding="utf-8")
+
+            def fake_popen(argv, **kwargs):
+                data_dir = Path(argv[argv.index("-D") + 1])
+                holder["launcher"] = real_popen(
+                    [sys.executable, str(launcher_script), str(data_dir / "postmaster.pid"), str(server_script)],
+                    cwd=kwargs.get("cwd"), env=dict(kwargs.get("env") or {}), stdin=subprocess.DEVNULL,
+                    stdout=kwargs.get("stdout"), stderr=kwargs.get("stderr"), start_new_session=True,
+                )
+                return holder["launcher"]
+
+            def respond(argv, **kwargs):
+                if "/usr/bin/initdb" in argv:
+                    Path(argv[argv.index("--pgdata") + 1]).mkdir(parents=True)
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                if "/usr/bin/postgres" in argv and "--single" in argv:
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                if "/usr/bin/pg_isready" in argv:
+                    return subprocess.CompletedProcess(argv, 1, "", "")  # never ready
+                raise AssertionError(f"unexpected command: {argv}")
+
+            with patch(
+                "trl.core.process_birth", return_value=f"v2:{'a' * 64}",
+            ), patch(
+                "trl.core.shutil.which", side_effect=lambda name: NATIVE_BINARIES.get(name),
+            ), patch("trl.core.os.geteuid", return_value=501), patch(
+                "trl.core.subprocess.Popen", side_effect=fake_popen,
+            ):
+                lifecycle = Lifecycle(self.config(self.entry()), "test", root, "run-leak", root / "state", command_runner=respond)
+                data_dir = lifecycle.paths.global_dir / "pgdata-db"
+                with self.assertRaises(RuntimeError):
+                    lifecycle.prepare()
+                launcher_pid = holder["launcher"].pid
+                server_pid = int((data_dir / "postmaster.pid").read_text().split("\n", 1)[0])
+                try:
+                    self.assertNotEqual(launcher_pid, server_pid, "the scenario must model a separate server process")
+                    with self.assertRaises(ProcessLookupError, msg="the server survived the failed startup"):
+                        os.kill(server_pid, 0)
+                    code, report = lifecycle.cleanup(70, None, "startup failed")
+                    self.assertEqual(code, EXIT_INFRASTRUCTURE)
+                    self.assertEqual(report["cleanup"]["residual"], [])
+                    self.assertEqual(report["cleanup"]["status"], "failed")
+                    states = {item["kind"]: item["state"] for item in lifecycle.ledger["resources"]}
+                    self.assertEqual(states, {"process": "already_absent", "filesystem": "removed"})
+                    self.assertFalse(data_dir.exists())
+                finally:
+                    try:
+                        os.kill(server_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
 
     def test_native_resources_are_reclaimed_by_the_existing_cleanup_path(self):
         entry = self.entry()

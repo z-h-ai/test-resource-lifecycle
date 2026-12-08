@@ -603,11 +603,46 @@ class Lifecycle:
                     raise RuntimeError("managed PostgreSQL readiness timed out")
                 time.sleep(.5)
         except BaseException:
-            if process is not None and process.poll() is None:
-                process.kill(); process.wait()
+            self._kill_native_startup(process, data_dir)
             raise
         url = f"postgresql://{entry['username']}:{password}@127.0.0.1:{port}/{entry['database']}"
         self.environment[entry["inject_url_env"]] = url
+
+    def _kill_native_startup(self, process: subprocess.Popen[Any] | None, data_dir: Path) -> None:
+        """Kill the whole server tree after a failed native startup.
+
+        The Popen handle may only name the privilege-dropping launcher: with
+        runuser and setpriv the server stays in this process group, but the
+        util-linux su fallback moves it into a session of its own. The group is
+        killed first, and the postmaster.pid of this run's own data directory
+        then serves as the backstop for a server the group kill cannot reach.
+        """
+        if process is None:
+            return
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            process.wait(timeout=10)
+        except (subprocess.TimeoutExpired, ValueError):
+            pass
+        try:
+            recorded = int((data_dir / "postmaster.pid").read_text(encoding="utf-8").split("\n", 1)[0])
+        except (OSError, ValueError):
+            return
+        if process_is_gone(recorded):
+            return
+        # The recorded pid is written by the server we just started in this
+        # run's own data directory; a leftover file would name a pid that is
+        # already gone (checked above) or was recycled in the seconds since.
+        try:
+            os.kill(recorded, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            return
+        until = time.monotonic() + 5
+        while time.monotonic() < until and not process_is_gone(recorded):
+            time.sleep(.05)
 
     def _native_account(self, user: str) -> pwd.struct_passwd | None:
         # PostgreSQL refuses to run as root; when TRL itself is root, the whole
@@ -620,14 +655,23 @@ class Lifecycle:
             raise RuntimeError(f"native PostgreSQL mode requires an existing unprivileged user: {user}") from exc
 
     def _unprivileged_argv(self, argv: list[str], user: str) -> list[str]:
-        if self._native_account(user) is None:
+        account = self._native_account(user)
+        if account is None:
             return argv
         runuser = shutil.which("runuser")
         if runuser:
             return [runuser, "-u", user, "--", *argv]
+        setpriv = shutil.which("setpriv")
+        if setpriv:
+            # Unlike util-linux su, setpriv keeps the server in this process
+            # group, so a failed startup can kill the whole group.
+            return [
+                setpriv, "--reuid", str(account.pw_uid), "--regid", str(account.pw_gid),
+                "--clear-groups", "--", *argv,
+            ]
         su_path = shutil.which("su")
         if not su_path:
-            raise RuntimeError("native PostgreSQL mode as root requires runuser or su to drop privileges")
+            raise RuntimeError("native PostgreSQL mode as root requires runuser, setpriv, or su to drop privileges")
         return [su_path, "-s", "/bin/sh", user, "-c", "exec " + shlex.join(argv)]
 
     def _free_tcp_port(self) -> int:

@@ -33,6 +33,10 @@ LABEL_KEYS = (
 SECRET_RE = re.compile(
     r"(?i)((?:authorization|password|token|secret|database_url)\s*[:=]\s*)([^\s,;]+)"
 )
+# PostgreSQL server settings are restricted to safe characters because they are
+# appended verbatim to the server command line (`-c key=value`).
+PG_SETTING_KEY_RE = re.compile(r"^[a-z][a-z0-9_.]{0,62}$")
+PG_SETTING_VALUE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+/:%-]{0,127}$")
 TERMINAL_RESOURCE_STATES = {"removed", "already_absent"}
 
 
@@ -252,7 +256,7 @@ def _validate_resource(kind: str, entry: Any, label: str) -> None:
     if not isinstance(name, str) or not ID_RE.fullmatch(name):
         raise ValueError(f"{label}.name must match the safe ID contract")
     if kind == "postgresql":
-        allowed = {"name", "image", "database", "username", "password_env", "inject_url_env"}
+        allowed = {"name", "image", "database", "username", "password_env", "inject_url_env", "settings"}
         if set(entry) - allowed:
             raise ValueError(f"unknown {label} fields: {sorted(set(entry) - allowed)}")
         if not DB_RE.fullmatch(str(entry.get("database", ""))):
@@ -261,6 +265,15 @@ def _validate_resource(kind: str, entry: Any, label: str) -> None:
             raise ValueError(f"{label}.username is invalid")
         if not isinstance(entry.get("password_env"), str) or not isinstance(entry.get("inject_url_env"), str):
             raise ValueError(f"{label} requires password_env and inject_url_env")
+        settings = entry.get("settings")
+        if settings is not None:
+            if not isinstance(settings, dict) or not settings:
+                raise ValueError(f"{label}.settings must be a non-empty object with string values")
+            for key, value in settings.items():
+                if not isinstance(key, str) or not PG_SETTING_KEY_RE.fullmatch(key):
+                    raise ValueError(f"{label}.settings keys must be lowercase PostgreSQL parameter names")
+                if not isinstance(value, str) or not PG_SETTING_VALUE_RE.fullmatch(value):
+                    raise ValueError(f"{label}.settings values must match the safe parameter grammar")
     elif kind == "docker_compose":
         allowed = {"name", "file", "services", "environment", "remove_volumes"}
         if set(entry) - allowed:
@@ -446,6 +459,7 @@ class Lifecycle:
             "-v", f"{volume_id}:/var/lib/postgresql/data",
             "-e", f"POSTGRES_USER={entry['username']}", "-e", "POSTGRES_PASSWORD",
             "-e", f"POSTGRES_DB={entry['database']}", entry.get("image", "postgres:16-alpine"),
+            *self._postgres_setting_args(entry),
         ]
         container_id = self.runner(args, cwd=self.workdir, env={**self.environment, "POSTGRES_PASSWORD": password}, timeout=60).stdout.strip()
         self.add_resource("container", container_id, entry["name"], {"adapter": "postgresql"})
@@ -465,6 +479,13 @@ class Lifecycle:
             time.sleep(.5)
         url = f"postgresql://{entry['username']}:{password}@127.0.0.1:{port}/{entry['database']}"
         self.environment[entry["inject_url_env"]] = url
+
+    def _postgres_setting_args(self, entry: dict[str, Any]) -> list[str]:
+        settings = entry.get("settings") or {}
+        args: list[str] = []
+        for key in sorted(settings):
+            args.extend(["-c", f"{key}={settings[key]}"])
+        return args
 
     def _prepare_compose(self, entry: dict[str, Any]) -> None:
         compose_file = (self.workdir / entry["file"]).resolve()

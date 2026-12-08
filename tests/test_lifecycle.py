@@ -299,3 +299,66 @@ class SweepLedgerTests(unittest.TestCase):
                 outcomes = self.sweep(root)
             self.assertEqual([o["result"] for o in outcomes], ["preserved_missing_session_private"])
             cleanup.assert_not_called()
+
+
+class PostgresSettingsTests(unittest.TestCase):
+    def config(self, entry):
+        return {
+            "policy_version": 1, "repository_id": "example",
+            "profiles": {"test": {"resources": {"postgresql": [entry]}}},
+        }
+
+    def entry(self, **extra):
+        base = {
+            "name": "db", "database": "example_test", "username": "test",
+            "password_env": "PW", "inject_url_env": "DATABASE_URL",
+        }
+        base.update(extra)
+        return base
+
+    def runner_mock(self):
+        runner = Mock()
+
+        def respond(argv, **kwargs):
+            if argv[:2] == ["docker", "volume"]:
+                return subprocess.CompletedProcess(argv, 0, "vol-1\n", "")
+            if argv[:2] == ["docker", "run"]:
+                return subprocess.CompletedProcess(argv, 0, "container-1\n", "")
+            if argv[:2] == ["docker", "port"]:
+                return subprocess.CompletedProcess(argv, 0, "127.0.0.1:55432\n", "")
+            if "pg_isready" in argv:
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            raise AssertionError(f"unexpected command: {argv}")
+
+        runner.side_effect = respond
+        return runner
+
+    def docker_run_argv(self, lifecycle):
+        for call in lifecycle.runner.call_args_list:
+            argv = call.args[0]
+            if argv[:2] == ["docker", "run"]:
+                return argv
+        self.fail("docker run was not invoked")
+
+    def test_settings_are_appended_after_the_image(self):
+        entry = self.entry(settings={"fsync": "off", "synchronous_commit": "off"})
+        with tempfile.TemporaryDirectory() as raw, patch(
+            "trl.core.process_birth", return_value="birth",
+        ), patch("trl.core.docker_context_hash", return_value="d"):
+            root = Path(raw)
+            lifecycle = Lifecycle(self.config(entry), "test", root, "run-settings", root / "state", command_runner=self.runner_mock())
+            lifecycle.prepare()
+        argv = self.docker_run_argv(lifecycle)
+        image = "postgres:16-alpine"
+        self.assertEqual(argv[argv.index(image) + 1:], ["-c", "fsync=off", "-c", "synchronous_commit=off"])
+
+    def test_no_settings_keeps_docker_run_unchanged(self):
+        with tempfile.TemporaryDirectory() as raw, patch(
+            "trl.core.process_birth", return_value="birth",
+        ), patch("trl.core.docker_context_hash", return_value="d"):
+            root = Path(raw)
+            lifecycle = Lifecycle(self.config(self.entry()), "test", root, "run-plain", root / "state", command_runner=self.runner_mock())
+            lifecycle.prepare()
+        argv = self.docker_run_argv(lifecycle)
+        image = "postgres:16-alpine"
+        self.assertEqual(argv.index(image), len(argv) - 1)

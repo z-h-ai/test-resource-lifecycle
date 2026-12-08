@@ -31,6 +31,37 @@ class ContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "database is invalid"):
             validate_config(value, "unit")
 
+    def postgresql(self, **extra):
+        entry = {"name": "db", "database": "example_test", "username": "test", "password_env": "PW", "inject_url_env": "DATABASE_URL"}
+        entry.update(extra)
+        value = valid()
+        value["profiles"]["unit"]["resources"] = {"postgresql": [entry]}
+        return value
+
+    def test_postgresql_settings_are_accepted(self):
+        validate_config(self.postgresql(settings={"fsync": "off", "synchronous_commit": "off", "full_page_writes": "off"}), "unit")
+        validate_config(self.postgresql(settings={"autovacuum.naptime": "1"}), "unit")
+        validate_config(self.postgresql(settings={"shared_buffers": "128MB"}), "unit")
+
+    def test_invalid_settings_keys_are_rejected(self):
+        for key in ("fsync; drop", "Fsync", "-fsync", "fsync drop", ""):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "settings keys"):
+                validate_config(self.postgresql(settings={key: "off"}), "unit")
+
+    def test_invalid_settings_values_are_rejected(self):
+        for value in ("", "off; drop database", "1 2", "a'b", "$(x)", "a\nb"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "safe parameter grammar"):
+                validate_config(self.postgresql(settings={"fsync": value}), "unit")
+
+    def test_settings_must_be_a_non_empty_object(self):
+        with self.assertRaisesRegex(ValueError, "non-empty object"):
+            validate_config(self.postgresql(settings={}), "unit")
+        with self.assertRaisesRegex(ValueError, "non-empty object"):
+            validate_config(self.postgresql(settings=["fsync=off"]), "unit")
+        with self.assertRaisesRegex(ValueError, "safe parameter grammar"):
+            validate_config(self.postgresql(settings={"fsync": 1}), "unit")
+
+
     def test_labels_are_complete(self):
         context = {"repository_id": "r", "run_id": "x", "execution_nonce": "n", "host_id": "h", "docker_context": "d"}
         actual = labels(context)

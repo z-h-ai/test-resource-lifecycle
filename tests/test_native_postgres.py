@@ -5,6 +5,7 @@ assert zero residue after normal exit, SIGTERM and owner SIGKILL recovery.
 """
 from __future__ import annotations
 
+import glob
 import json
 import os
 import shutil
@@ -117,6 +118,43 @@ class NativePostgresIntegrationTests(unittest.TestCase):
             self.assert_no_native_residue(root, "native-url")
 
     @unittest.skipUnless(PSQL_PRESENT, "requires psql on PATH")
+    def test_native_server_has_no_unix_socket_and_requires_the_password(self):
+        # The managed server must not expose a local socket (a passwordless
+        # superuser entry point) and TCP must demand the scram password.
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            config_path = self.write_config(root)
+            env = self.env_for(root)
+            marker = root / "auth.json"
+            child = """
+import glob, json, os, pathlib, subprocess, sys, urllib.parse
+parts = urllib.parse.urlsplit(os.environ['DATABASE_URL'])
+port = parts.port
+noauth = urllib.parse.urlunsplit((parts.scheme, f"{parts.username}@{parts.hostname}:{port}", parts.path, '', ''))
+env = dict(os.environ, PGPASSFILE='/dev/null')
+env.pop('PGPASSWORD', None)
+def probe(url):
+    return subprocess.run(
+        ['psql', '--dbname', url, '--tuples-only', '--no-align', '--command', 'SELECT 1'],
+        env=env, stdin=subprocess.DEVNULL, text=True,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+pathlib.Path(sys.argv[1]).write_text(json.dumps({
+    'port': port,
+    'with_password': probe(os.environ['DATABASE_URL']),
+    'without_password': probe(noauth),
+    'unix_sockets': glob.glob('/tmp/.s.PGSQL.' + str(port) + '*'),
+}))
+"""
+            result = self.trl_run(config_path, env, "native-auth", child, str(marker))
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            findings = json.loads(marker.read_text())
+            self.assertEqual(findings["with_password"], 0, "TCP login with the injected password must succeed")
+            self.assertNotEqual(findings["without_password"], 0, "passwordless TCP login must fail")
+            self.assertEqual(findings["unix_sockets"], [], "the managed server must not create a Unix socket")
+            port = findings["port"]
+            self.assertEqual(glob.glob(f"/tmp/.s.PGSQL.{port}*"), [], "zero /tmp socket residue after the run")
+
+    @unittest.skipUnless(PSQL_PRESENT, "requires psql on PATH")
     def test_settings_apply_to_the_disposable_database(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
@@ -215,7 +253,7 @@ class NativePostgresIntegrationTests(unittest.TestCase):
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             try:
-                self.wait_for_postgres(root, "native-kill")
+                port = self.wait_for_postgres(root, "native-kill")
                 ledger_path = next(self.run_dir(root, "native-kill").glob("*/resource-ledger.json"))
                 deadline = time.monotonic() + 10
                 while time.monotonic() < deadline:
@@ -231,6 +269,65 @@ class NativePostgresIntegrationTests(unittest.TestCase):
             recovered = self.trl_run(config_path, env, "native-recovery", "pass")
             self.assertEqual(recovered.returncode, 0, recovered.stderr + recovered.stdout)
             self.assert_no_native_residue(root, "native-kill")
+            self.assertEqual(glob.glob(f"/tmp/.s.PGSQL.{port}*"), [], "zero /tmp residue after owner SIGKILL recovery")
+
+    def test_unclean_server_sigkill_leaves_zero_socket_residue(self):
+        # SIGKILLing the server itself is the harsher case: postgres cannot
+        # clean up after itself, so /tmp must stay clean by construction
+        # (no Unix socket was ever created).
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            config_path = self.write_config(root)
+            env = self.env_for(root)
+            child = (
+                "import os,socket,time,urllib.parse; "
+                "u=urllib.parse.urlparse(os.environ['DATABASE_URL']); "
+                "s=socket.create_connection((u.hostname,u.port),5); s.close(); "
+                "time.sleep(120)"
+            )
+            owner = subprocess.Popen(
+                [sys.executable, "-m", "trl", "run", "--config", str(config_path),
+                 "--profile", "native", "--run-id", "native-sig", "--", sys.executable, "-c", child],
+                cwd=REPO_ROOT, env=env, text=True,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            try:
+                port = self.wait_for_postgres(root, "native-sig")
+                ledger_path = next(self.run_dir(root, "native-sig").glob("*/resource-ledger.json"))
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    resources = json.loads(ledger_path.read_text())["resources"]
+                    processes = [
+                        int(item["id"]) for item in resources
+                        if item.get("kind") == "process" and item.get("adapter") == "postgresql-native"
+                    ]
+                    if processes:
+                        break
+                    time.sleep(.05)
+                else:
+                    self.fail("native process was not durably recorded before the deadline")
+            finally:
+                owner.kill()
+                owner.wait(timeout=10)
+            server_pid = processes[0]
+            os.kill(server_pid, signal.SIGKILL)
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(server_pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(.05)
+            else:
+                self.fail("the SIGKILLed server process did not disappear")
+            self.assertEqual(
+                glob.glob(f"/tmp/.s.PGSQL.{port}*"), [],
+                "an uncleanly killed server must not leave socket residue in /tmp",
+            )
+            recovered = self.trl_run(config_path, env, "native-sig-recovery", "pass")
+            self.assertEqual(recovered.returncode, 0, recovered.stderr + recovered.stdout)
+            self.assert_no_native_residue(root, "native-sig")
+            self.assertEqual(glob.glob(f"/tmp/.s.PGSQL.{port}*"), [])
 
 
 class NativeLedgerContractTests(unittest.TestCase):

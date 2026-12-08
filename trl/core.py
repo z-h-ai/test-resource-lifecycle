@@ -535,12 +535,27 @@ class Lifecycle:
             # markers and must keep its owner.
             data_dir.mkdir(parents=True, mode=0o700)
             os.chown(data_dir, account.pw_uid, account.pw_gid)
-        initdb_argv = [
-            binaries["initdb"], "--pgdata", str(data_dir), "--username", entry["username"],
-            "--encoding", "UTF8", "--no-locale",
-            "--auth-local", "trust", "--auth-host", "scram-sha-256",
-        ]
-        self.runner(self._unprivileged_argv(initdb_argv, native_user), cwd=self.workdir, env=self.environment, timeout=120)
+        # A Unix socket would be a passwordless local superuser entry point and
+        # survive a SIGKILLed server in /tmp, so local trust is dropped in
+        # favour of scram-sha-256 and the server never creates a socket.
+        password_file = self.paths.global_dir / f".pgpw-{entry['name']}"
+        fd = os.open(password_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(password + "\n")
+        if account is not None:
+            os.chown(password_file, account.pw_uid, account.pw_gid)
+        try:
+            # initdb requires a superuser password once local authentication is
+            # not trust; the password travels only through this 0600 file.
+            initdb_argv = [
+                binaries["initdb"], "--pgdata", str(data_dir), "--username", entry["username"],
+                "--encoding", "UTF8", "--no-locale",
+                "--auth-local", "scram-sha-256", "--auth-host", "scram-sha-256",
+                "--pwfile", str(password_file),
+            ]
+            self.runner(self._unprivileged_argv(initdb_argv, native_user), cwd=self.workdir, env=self.environment, timeout=120)
+        finally:
+            password_file.unlink(missing_ok=True)
         create_sql = (
             f"CREATE DATABASE {entry['database']};\n"
             f"ALTER USER {entry['username']} WITH PASSWORD {_sql_literal(password)};\n"
@@ -562,6 +577,7 @@ class Lifecycle:
             binaries["postgres"], "-D", str(data_dir),
             "-h", "127.0.0.1", "-p", str(port),
             *self._postgres_setting_args(entry),
+            "-c", "unix_socket_directories=",
         ]
         process: subprocess.Popen[Any] | None = None
         try:

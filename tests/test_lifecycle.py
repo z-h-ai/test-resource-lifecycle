@@ -419,11 +419,14 @@ class NativePostgresMockTests(unittest.TestCase):
             data_dir = lifecycle.paths.global_dir / "pgdata-db"
             initdb_calls = self.calls_for(runner, NATIVE_BINARIES["initdb"])
             self.assertEqual(len(initdb_calls), 1)
+            pwfile = Path(initdb_calls[0].args[0][initdb_calls[0].args[0].index("--pwfile") + 1])
             self.assertEqual(initdb_calls[0].args[0], [
                 "/usr/bin/initdb", "--pgdata", str(data_dir), "--username", "test",
-                "--encoding", "UTF8", "--no-locale", "--auth-local", "trust",
-                "--auth-host", "scram-sha-256",
+                "--encoding", "UTF8", "--no-locale", "--auth-local", "scram-sha-256",
+                "--auth-host", "scram-sha-256", "--pwfile", str(pwfile),
             ])
+            self.assertEqual(pwfile.parent, lifecycle.paths.global_dir)
+            self.assertFalse(pwfile.exists(), "the pwfile must be deleted right after initdb")
             single_calls = self.calls_for(runner, NATIVE_BINARIES["postgres"])
             self.assertEqual(len(single_calls), 1)
             self.assertEqual(single_calls[0].args[0], ["/usr/bin/postgres", "--single", "-D", str(data_dir), "postgres"])
@@ -437,6 +440,7 @@ class NativePostgresMockTests(unittest.TestCase):
             self.assertEqual(popen.call_args.args[0], [
                 "/usr/bin/postgres", "-D", str(data_dir),
                 "-h", "127.0.0.1", "-p", port, "-c", "fsync=off",
+                "-c", "unix_socket_directories=",
             ])
             self.assertEqual(popen.call_args.kwargs["start_new_session"], True)
             resources = lifecycle.ledger["resources"]
@@ -551,6 +555,24 @@ class NativePostgresMockTests(unittest.TestCase):
         self.assertEqual(spawn_argv[:5], ["/bin/su", "-s", "/bin/sh", "pg-test", "-c"])
         self.assertTrue(spawn_argv[5].startswith("exec /usr/bin/postgres "))
 
+    def test_pwfile_is_0600_only_on_disk_and_never_on_a_command_line(self):
+        observed = {}
+
+        def respond(argv, **kwargs):
+            if NATIVE_BINARIES["initdb"] in argv:
+                pwfile = Path(argv[argv.index("--pwfile") + 1])
+                observed["mode"] = pwfile.stat().st_mode & 0o777
+                observed["content"] = pwfile.read_text()
+                observed["argv"] = argv
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            lifecycle, popen, fake_process = self.prepare(root, self.entry(), runner=respond)
+        self.assertEqual(observed["mode"], 0o600, "the pwfile must be readable by its owner only")
+        self.assertEqual(observed["content"], lifecycle.secrets[0] + "\n")
+        self.assertNotIn(lifecycle.secrets[0], " ".join(observed["argv"]), "the password must never appear on a command line")
+
     def test_root_precreates_a_0700_data_directory_before_the_privilege_drop(self):
         runner = self.runner_mock()
         events: list[str] = []
@@ -586,15 +608,19 @@ class NativePostgresMockTests(unittest.TestCase):
             lifecycle = Lifecycle(self.config(self.entry()), "test", root, "run-root-dir", root / "state", command_runner=respond)
             lifecycle.prepare()
             data_dir = lifecycle.paths.global_dir / "pgdata-db"
+            pwfile = lifecycle.paths.global_dir / ".pgpw-db"
             self.assertEqual(
                 events,
-                ["mkdir:700", f"chown:{data_dir}:160:160", "initdb"],
+                ["mkdir:700", f"chown:{data_dir}:160:160", f"chown:{pwfile}:160:160", "initdb"],
                 "root must create the 0700 data dir, chown it, and only then run initdb",
             )
             self.assertEqual(data_dir.stat().st_mode & 0o777, 0o700)
             self.assertEqual(data_dir.stat().st_uid, os.getuid(), "chown is mocked, so the real owner is this user")
             chown_targets = [event.split(":")[1] for event in events if event.startswith("chown:")]
-            self.assertEqual(chown_targets, [str(data_dir)], "the run directory itself must never be chowned")
+            self.assertEqual(
+                chown_targets, [str(data_dir), str(pwfile)],
+                "only the data dir and pwfile are handed over; never the run directory",
+            )
             self.assertNotEqual(str(lifecycle.paths.global_dir), str(data_dir))
 
     def test_native_resources_are_reclaimed_by_the_existing_cleanup_path(self):

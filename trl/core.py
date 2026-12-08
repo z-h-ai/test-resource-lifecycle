@@ -526,6 +526,15 @@ class Lifecycle:
         native_user = entry.get("native_user", "postgres")
         data_dir = self.paths.global_dir / f"pgdata-{entry['name']}"
         port = self._free_tcp_port()
+        account = self._native_account(native_user)
+        if account is not None:
+            # As root, initdb cannot create the data directory through the
+            # privilege drop (the run directory belongs to root): pre-create it
+            # (0700) and hand it to the target account. Only the data directory
+            # is chowned - the run directory holds the ledger and ownership
+            # markers and must keep its owner.
+            data_dir.mkdir(parents=True, mode=0o700)
+            os.chown(data_dir, account.pw_uid, account.pw_gid)
         initdb_argv = [
             binaries["initdb"], "--pgdata", str(data_dir), "--username", entry["username"],
             "--encoding", "UTF8", "--no-locale",
@@ -584,15 +593,19 @@ class Lifecycle:
         url = f"postgresql://{entry['username']}:{password}@127.0.0.1:{port}/{entry['database']}"
         self.environment[entry["inject_url_env"]] = url
 
-    def _unprivileged_argv(self, argv: list[str], user: str) -> list[str]:
-        # PostgreSQL refuses to run as root; when TRL itself is root, hand the
-        # whole server lifecycle to a fixed non-privileged account.
+    def _native_account(self, user: str) -> pwd.struct_passwd | None:
+        # PostgreSQL refuses to run as root; when TRL itself is root, the whole
+        # server lifecycle is handed to a fixed non-privileged account.
         if os.geteuid() != 0:
-            return argv
+            return None
         try:
-            pwd.getpwnam(user)
+            return pwd.getpwnam(user)
         except KeyError as exc:
             raise RuntimeError(f"native PostgreSQL mode requires an existing unprivileged user: {user}") from exc
+
+    def _unprivileged_argv(self, argv: list[str], user: str) -> list[str]:
+        if self._native_account(user) is None:
+            return argv
         runuser = shutil.which("runuser")
         if runuser:
             return [runuser, "-u", user, "--", *argv]

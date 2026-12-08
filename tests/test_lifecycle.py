@@ -497,7 +497,9 @@ class NativePostgresMockTests(unittest.TestCase):
             "trl.core.process_birth", return_value="birth",
         ), patch(
             "trl.core.shutil.which", side_effect=lambda name: NATIVE_BINARIES.get(name) if name in NATIVE_BINARIES else None,
-        ), patch("trl.core.os.geteuid", return_value=0), patch("trl.core.pwd.getpwnam"):
+        ), patch("trl.core.os.geteuid", return_value=0), patch(
+            "trl.core.pwd.getpwnam", return_value=Mock(pw_uid=501, pw_gid=20),
+        ), patch("trl.core.os.chown"):
             root = Path(raw)
             lifecycle = Lifecycle(self.config(self.entry()), "test", root, "run-root-missing", root / "state", command_runner=runner)
             with self.assertRaisesRegex(RuntimeError, "runuser or su"):
@@ -509,8 +511,8 @@ class NativePostgresMockTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as raw, patch(
             "trl.core.process_birth", return_value=f"v2:{'a' * 64}",
         ), patch("trl.core.os.geteuid", return_value=0), patch(
-            "trl.core.pwd.getpwnam", return_value=Mock(),
-        ), patch(
+            "trl.core.pwd.getpwnam", return_value=Mock(pw_uid=501, pw_gid=20),
+        ), patch("trl.core.os.chown"), patch(
             "trl.core.shutil.which", side_effect=lambda name: {"initdb": "/usr/bin/initdb", "postgres": "/usr/bin/postgres", "pg_isready": "/usr/bin/pg_isready", "runuser": "/usr/sbin/runuser"}.get(name),
         ), patch("trl.core.subprocess.Popen") as popen:
             fake_process = popen.return_value
@@ -533,8 +535,8 @@ class NativePostgresMockTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as raw, patch(
             "trl.core.process_birth", return_value=f"v2:{'a' * 64}",
         ), patch("trl.core.os.geteuid", return_value=0), patch(
-            "trl.core.pwd.getpwnam", return_value=Mock(),
-        ), patch(
+            "trl.core.pwd.getpwnam", return_value=Mock(pw_uid=501, pw_gid=20),
+        ), patch("trl.core.os.chown"), patch(
             "trl.core.shutil.which", side_effect=lambda name: {
                 **NATIVE_BINARIES, "su": "/bin/su",
             }.get(name),
@@ -548,6 +550,52 @@ class NativePostgresMockTests(unittest.TestCase):
         spawn_argv = popen.call_args.args[0]
         self.assertEqual(spawn_argv[:5], ["/bin/su", "-s", "/bin/sh", "pg-test", "-c"])
         self.assertTrue(spawn_argv[5].startswith("exec /usr/bin/postgres "))
+
+    def test_root_precreates_a_0700_data_directory_before_the_privilege_drop(self):
+        runner = self.runner_mock()
+        events: list[str] = []
+        real_mkdir = os.mkdir
+
+        def recording_mkdir(path, mode=0o777):
+            real_mkdir(path, mode)
+            if str(path).endswith("pgdata-db"):
+                events.append(f"mkdir:{mode:o}")
+
+        account = Mock(pw_uid=160, pw_gid=160)
+        with tempfile.TemporaryDirectory() as raw, patch(
+            "trl.core.process_birth", return_value=f"v2:{'a' * 64}",
+        ), patch("trl.core.os.geteuid", return_value=0), patch(
+            "trl.core.pwd.getpwnam", return_value=account,
+        ), patch(
+            "trl.core.os.mkdir", side_effect=recording_mkdir,
+        ), patch(
+            "trl.core.os.chown",
+            side_effect=lambda path, uid, gid: events.append(f"chown:{path}:{uid}:{gid}"),
+        ), patch(
+            "trl.core.shutil.which", side_effect=lambda name: {"initdb": "/usr/bin/initdb", "postgres": "/usr/bin/postgres", "pg_isready": "/usr/bin/pg_isready", "runuser": "/usr/sbin/runuser"}.get(name),
+        ), patch("trl.core.subprocess.Popen") as popen:
+            fake_process = popen.return_value
+            fake_process.pid = 4242
+            fake_process.poll = Mock(return_value=None)
+            root = Path(raw)
+            def respond(argv, **kwargs):
+                if "/usr/bin/initdb" in argv:
+                    events.append("initdb")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            lifecycle = Lifecycle(self.config(self.entry()), "test", root, "run-root-dir", root / "state", command_runner=respond)
+            lifecycle.prepare()
+            data_dir = lifecycle.paths.global_dir / "pgdata-db"
+            self.assertEqual(
+                events,
+                ["mkdir:700", f"chown:{data_dir}:160:160", "initdb"],
+                "root must create the 0700 data dir, chown it, and only then run initdb",
+            )
+            self.assertEqual(data_dir.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(data_dir.stat().st_uid, os.getuid(), "chown is mocked, so the real owner is this user")
+            chown_targets = [event.split(":")[1] for event in events if event.startswith("chown:")]
+            self.assertEqual(chown_targets, [str(data_dir)], "the run directory itself must never be chowned")
+            self.assertNotEqual(str(lifecycle.paths.global_dir), str(data_dir))
 
     def test_native_resources_are_reclaimed_by_the_existing_cleanup_path(self):
         entry = self.entry()

@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from trl.core import Lifecycle, cleanup_ledger_resource, owner_alive, process_birth
+from trl.core import Lifecycle, cleanup_ledger_resource, owner_alive, process_birth, sweep_ledgers
 
 
 class LifecycleTests(unittest.TestCase):
@@ -140,3 +140,162 @@ class LifecycleTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def dead_owner():
+    return {"pid": 999999, "host_id": "h", "process_birth": f"v2:{'a' * 64}"}
+
+
+class SweepLedgerTests(unittest.TestCase):
+    def write_ledger(
+        self, root: Path, run_id: str, resources, *, docker_context="none",
+        owner=None, lifecycle_mode=None, session_status=None,
+    ):
+        nonce = f"nonce-{run_id}"
+        run_dir = root / "state" / "test-resource-lifecycle" / "runs" / "repo" / run_id / nonce
+        run_dir.mkdir(parents=True)
+        context = {
+            "policy_version": 1, "repository_id": "repo", "profile": "test",
+            "run_id": run_id, "execution_nonce": nonce, "host_id": "h",
+            "docker_context": docker_context, "owner": owner or dead_owner(),
+        }
+        if lifecycle_mode:
+            context["lifecycle_mode"] = lifecycle_mode
+        if session_status:
+            context["session_status"] = session_status
+        path = run_dir / "resource-ledger.json"
+        path.write_text(
+            json.dumps({"context": context, "resources": resources, "updated_at": "2026-12-08T00:00:00+00:00"}),
+            encoding="utf-8",
+        )
+        return path
+
+    def sweep(self, root: Path):
+        return sweep_ledgers(
+            repository_id="repo", all_repos=False, immediate=True,
+            state_root=root / "state", current_host="h",
+        )
+
+    def test_terminal_ledgers_and_empty_ledgers_skip_docker(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            path = self.write_ledger(root, "done-1", [
+                {"kind": "container", "id": "c1", "state": "removed"},
+                {"kind": "volume", "id": "v1", "state": "already_absent"},
+            ], docker_context="foreign")
+            self.write_ledger(root, "done-2", [], docker_context="foreign")
+            with patch("trl.core.docker_context_hash") as context_hash, patch(
+                "trl.core.cleanup_ledger_resource",
+            ) as cleanup:
+                outcomes = self.sweep(root)
+            self.assertEqual([o["result"] for o in outcomes], ["already_swept", "already_swept"])
+            self.assertEqual({o["ledger"] for o in outcomes}, {
+                str(path), str(root / "state/test-resource-lifecycle/runs/repo/done-2/nonce-done-2/resource-ledger.json"),
+            })
+            context_hash.assert_not_called()
+            cleanup.assert_not_called()
+            self.assertIn('"state": "removed"', path.read_text())
+
+    def test_terminal_check_uses_only_trl_written_states(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            self.write_ledger(root, "mixed", [
+                {"kind": "container", "id": "c1", "state": "removed"},
+                {"kind": "volume", "id": "v2", "state": "preserved_label_mismatch"},
+            ], docker_context="none")
+
+            def remove(item, context, deadline, runner=None):
+                return {"kind": item["kind"], "id": item["id"], "result": "removed", "attempts": 1}
+
+            with patch("trl.core.cleanup_ledger_resource", side_effect=remove) as cleanup:
+                outcomes = self.sweep(root)
+            self.assertEqual([o["result"] for o in outcomes], ["swept"])
+            self.assertEqual(cleanup.call_count, 2, "mixed ledgers keep the unchanged per-resource sweep path")
+
+    def test_nonterminal_ledgers_are_swept_and_hash_is_computed_once(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            first = self.write_ledger(root, "live-1", [
+                {"kind": "container", "id": "c1", "state": "created"},
+            ], docker_context="d")
+            second = self.write_ledger(root, "live-2", [
+                {"kind": "volume", "id": "v1", "state": "created"},
+                {"kind": "network", "id": "n1", "state": "created"},
+            ], docker_context="d")
+
+            def remove(item, context, deadline, runner=None):
+                return {"kind": item["kind"], "id": item["id"], "result": "removed", "attempts": 1}
+
+            with patch("trl.core.docker_context_hash", return_value="d") as context_hash, patch(
+                "trl.core.cleanup_ledger_resource", side_effect=remove,
+            ) as cleanup:
+                outcomes = self.sweep(root)
+            self.assertEqual([o["result"] for o in outcomes], ["swept", "swept"])
+            self.assertEqual(context_hash.call_count, 1, "Docker context must be hashed at most once per sweep")
+            self.assertEqual(cleanup.call_count, 3, "every non-terminal resource keeps the per-resource sweep path")
+            for path in (first, second):
+                payload = json.loads(path.read_text())
+                self.assertTrue(all(item["state"] == "removed" for item in payload["resources"]))
+
+    def test_foreign_context_nonterminal_ledger_is_preserved_unchanged(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            path = self.write_ledger(root, "foreign", [
+                {"kind": "container", "id": "c1", "state": "created"},
+            ], docker_context="d")
+            original = path.read_text()
+            with patch("trl.core.docker_context_hash", return_value="other") as context_hash, patch(
+                "trl.core.cleanup_ledger_resource",
+            ) as cleanup:
+                outcomes = self.sweep(root)
+            self.assertEqual([o["result"] for o in outcomes], ["preserved_host_or_context_mismatch"])
+            context_hash.assert_called_once()
+            cleanup.assert_not_called()
+            self.assertEqual(path.read_text(), original)
+
+    def test_active_owner_is_preserved_before_any_resource_work(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            owner = {"pid": 123, "host_id": "h", "process_birth": f"v2:{'a' * 64}"}
+            self.write_ledger(root, "active", [
+                {"kind": "container", "id": "c1", "state": "created"},
+            ], docker_context="current", owner=owner)
+            with patch("trl.core.docker_context_hash", return_value="current"), patch(
+                "trl.core.os.kill",
+            ) as kill, patch("trl.core.process_birth", return_value=owner["process_birth"]), patch(
+                "trl.core.cleanup_ledger_resource",
+            ) as cleanup:
+                outcomes = self.sweep(root)
+            self.assertEqual([o["result"] for o in outcomes], ["preserved_active_owner"])
+            kill.assert_called_once_with(123, 0)
+            cleanup.assert_not_called()
+
+    def test_candidate_waiting_flow_is_unchanged_for_nonterminal_ledgers(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            self.write_ledger(root, "candidate", [
+                {"kind": "container", "id": "c1", "state": "created"},
+            ], docker_context="none")
+            with patch("trl.core.cleanup_ledger_resource") as cleanup:
+                first = sweep_ledgers(
+                    repository_id="repo", all_repos=False, immediate=False,
+                    state_root=root / "state", current_host="h",
+                )
+                second = sweep_ledgers(
+                    repository_id="repo", all_repos=False, immediate=False,
+                    state_root=root / "state", current_host="h",
+                )
+            self.assertEqual([o["result"] for o in first], ["candidate_recorded"])
+            self.assertEqual([o["result"] for o in second], ["candidate_waiting"])
+            cleanup.assert_not_called()
+
+    def test_session_ledgers_never_take_the_terminal_shortcut(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            self.write_ledger(root, "session", [
+                {"kind": "container", "id": "c1", "state": "removed"},
+            ], docker_context="none", lifecycle_mode="session", session_status="open")
+            with patch("trl.core.cleanup_ledger_resource") as cleanup:
+                outcomes = self.sweep(root)
+            self.assertEqual([o["result"] for o in outcomes], ["preserved_missing_session_private"])
+            cleanup.assert_not_called()

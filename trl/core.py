@@ -33,6 +33,7 @@ LABEL_KEYS = (
 SECRET_RE = re.compile(
     r"(?i)((?:authorization|password|token|secret|database_url)\s*[:=]\s*)([^\s,;]+)"
 )
+TERMINAL_RESOURCE_STATES = {"removed", "already_absent"}
 
 
 def utc_now() -> str:
@@ -664,6 +665,26 @@ def _inspect_labels(kind: str, resource_id: str, runner: Callable[..., subproces
     return parsed.get("Config", {}).get("Labels") or parsed.get("Labels") or {}
 
 
+def process_is_gone(pid: int) -> bool:
+    """True once the kernel no longer holds a live (or unreaped zombie) process.
+
+    os.kill(pid, 0) keeps succeeding for a zombie, and a managed PostgreSQL
+    server exits quickly while remaining unreaped until its owner reaps it, so
+    child processes are checked through waitpid first. PIDs owned by other
+    processes fall back to the live-PID probe.
+    """
+    try:
+        reaped, _ = os.waitpid(pid, os.WNOHANG)
+        return reaped == pid
+    except ChildProcessError:
+        pass  # not our child: only live-PID state can decide
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
 def cleanup_ledger_resource(
     item: dict[str, Any], context: dict[str, Any], deadline: float,
     runner: Callable[..., subprocess.CompletedProcess[str]] = command,
@@ -673,9 +694,7 @@ def cleanup_ledger_resource(
     try:
         if kind == "process":
             pid = int(resource_id)
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
+            if process_is_gone(pid):
                 result.update(result="already_absent", attempts=1)
                 return result
             recorded_birth = item.get("process_birth")
@@ -690,16 +709,32 @@ def cleanup_ledger_resource(
             if current_birth != recorded_birth:
                 result.update(result="preserved_identity_mismatch", attempts=1)
                 return result
-            os.killpg(pid, signal.SIGTERM)
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                # The group may already be gone while an unreaped child lingers.
+                if process_is_gone(pid):
+                    result.update(result="removed", attempts=1)
+                    return result
+                os.kill(pid, signal.SIGTERM)
             until = min(deadline, time.monotonic() + 5)
             while time.monotonic() < until:
-                try:
-                    os.kill(pid, 0)
-                except ProcessLookupError:
+                if process_is_gone(pid):
                     break
                 time.sleep(.05)
             else:
-                os.killpg(pid, signal.SIGKILL)
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    os.kill(pid, signal.SIGKILL)
+                until = min(deadline, time.monotonic() + 5)
+                while time.monotonic() < until:
+                    if process_is_gone(pid):
+                        break
+                    time.sleep(.05)
+                else:
+                    result.update(result="remove_failed", attempts=1)
+                    return result
             result.update(result="removed", attempts=1)
             return result
         if kind == "filesystem":
@@ -762,6 +797,18 @@ def sweep_ledgers(
         raise ValueError("sweep requires --repo or --all")
     host_id = current_host or stable_host_id(state_root)
     outcomes: list[dict[str, Any]] = []
+    context_hash: str | None = None
+
+    def context_matches(ledger_context: Any) -> bool:
+        # The Docker context hash is needed only to classify a ledger that may
+        # still own live resources; compute it lazily, at most once per sweep.
+        nonlocal context_hash
+        if ledger_context in {"none", "unavailable"}:
+            return True
+        if context_hash is None:
+            context_hash = docker_context_hash()
+        return ledger_context == context_hash
+
     for ledger_path in iter_ledgers(state_root, repository_id if not all_repos else None):
         try:
             ledger = read_json(ledger_path)
@@ -769,8 +816,15 @@ def sweep_ledgers(
         except (ValueError, KeyError, TypeError) as exc:
             outcomes.append({"ledger": str(ledger_path), "result": "preserved_invalid_ledger", "error": redact(exc)})
             continue
-        ledger_context = context.get("docker_context")
-        context_mismatch = ledger_context not in {"none", "unavailable"} and ledger_context != docker_context_hash()
+        # Every resource already carries a terminal state written by TRL itself,
+        # so there is nothing this host could clean: skip without any Docker
+        # probe. Session ledgers keep their dedicated close/recovery path.
+        if context.get("lifecycle_mode") != "session" and all(
+            item.get("state") in TERMINAL_RESOURCE_STATES for item in ledger.get("resources", [])
+        ):
+            outcomes.append({"ledger": str(ledger_path), "result": "already_swept"})
+            continue
+        context_mismatch = not context_matches(context.get("docker_context"))
         if context.get("host_id") != host_id or context_mismatch:
             outcomes.append({"ledger": str(ledger_path), "result": "preserved_host_or_context_mismatch"})
             continue

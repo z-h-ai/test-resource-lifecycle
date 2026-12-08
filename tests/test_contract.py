@@ -51,13 +51,17 @@ class ContractTests(unittest.TestCase):
                 validate_config(self.postgresql(settings={key: "off"}), "unit")
 
     def test_invalid_settings_values_are_rejected(self):
-        for value in ("", "off; drop database", "1 2", "a'b", "$(x)", "a\nb"):
+        for value in ("", "off; drop database", "1 2", "a'b", "$(x)", "a\nb", "a/../b"):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "safe parameter grammar"):
                 validate_config(self.postgresql(settings={"fsync": value}), "unit")
 
-    def test_settings_must_be_a_non_empty_object(self):
+    def test_settings_must_be_a_non_empty_object_of_strings(self):
         with self.assertRaisesRegex(ValueError, "non-empty object"):
             validate_config(self.postgresql(settings={}), "unit")
+        with self.assertRaisesRegex(ValueError, "non-empty object"):
+            validate_config(self.postgresql(settings=["fsync=off"]), "unit")
+        with self.assertRaisesRegex(ValueError, "safe parameter grammar"):
+            validate_config(self.postgresql(settings={"fsync": 1}), "unit")
 
     def test_native_mode_rejects_binding_override_settings(self):
         # Native mode owns the listen address, port, socket and file paths:
@@ -70,10 +74,6 @@ class ContractTests(unittest.TestCase):
     def test_docker_mode_still_accepts_binding_settings(self):
         validate_config(self.postgresql(settings={"listen_addresses": "127.0.0.1", "port": "5433"}), "unit")
         validate_config(self.postgresql(mode="docker", settings={"unix_socket_directories": "tmp"}), "unit")
-        with self.assertRaisesRegex(ValueError, "non-empty object"):
-            validate_config(self.postgresql(settings=["fsync=off"]), "unit")
-        with self.assertRaisesRegex(ValueError, "safe parameter grammar"):
-            validate_config(self.postgresql(settings={"fsync": 1}), "unit")
 
     def test_unknown_mode_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "mode must be"):

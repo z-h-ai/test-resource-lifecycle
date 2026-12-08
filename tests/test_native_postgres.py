@@ -399,8 +399,8 @@ class NativeGateWindowTests(unittest.TestCase):
         env["XDG_STATE_HOME"] = str(self.root / "state")
         return env
 
-    def ledger_path(self) -> Path:
-        return next((self.root / "state" / "test-resource-lifecycle" / "runs" / "trl-native" / "gate-window").glob("*/resource-ledger.json"))
+    def ledger_path(self, run_id: str = "gate-window") -> Path:
+        return next((self.root / "state" / "test-resource-lifecycle" / "runs" / "trl-native" / run_id).glob("*/resource-ledger.json"))
 
     def wait_for_server_exec(self, timeout: float = 30):
         deadline = time.monotonic() + timeout
@@ -422,7 +422,7 @@ class NativeGateWindowTests(unittest.TestCase):
             self.wait_for_server_exec()
             # Invariant: the ledger durably names the server before the gate
             # could release it (the marker is written after exec).
-            resources = json.loads(self.ledger_path().read_text())["resources"]
+            resources = json.loads(self.ledger_path("gate-window").read_text())["resources"]
             process_items = [
                 item for item in resources
                 if item.get("kind") == "process" and item.get("adapter") == "postgresql-native"
@@ -432,6 +432,9 @@ class NativeGateWindowTests(unittest.TestCase):
         finally:
             owner.kill()
             owner.wait(timeout=10)
+            for stream in (owner.stdout, owner.stderr):
+                if stream is not None:
+                    stream.close()
         try:
             os.kill(server_pid, 0)
         except ProcessLookupError:
@@ -444,28 +447,90 @@ class NativeGateWindowTests(unittest.TestCase):
         with self.assertRaises(ProcessLookupError, msg="the recovery sweep must reap the execed server"):
             os.kill(server_pid, 0)
         data_dir = next(
-            item["id"] for item in json.loads(self.ledger_path().read_text())["resources"]
+            item["id"] for item in json.loads(self.ledger_path("gate-window").read_text())["resources"]
             if item.get("kind") == "filesystem"
         )
         self.assertFalse(Path(data_dir).exists(), "the recovery sweep must remove the data directory")
+
+    def test_owner_sigkilled_during_initdb_leaves_no_password_trace(self):
+        # With the pwfile gone there is nothing on disk that ever carries the
+        # password; slow the initdb shim so the owner can be killed inside its
+        # window and the recovery sweep must leave no password-bearing file.
+        password = "s3cr3t-window-pw"
+        initdb_shim = self.bin_dir / "initdb"
+        initdb_shim.write_text("#!/bin/sh\nsleep 2\n", encoding="utf-8")
+        initdb_shim.chmod(0o755)
+        config = {
+            "policy_version": 1, "repository_id": "trl-native",
+            "profiles": {"native": {"resources": {"postgresql": [native_entry()]}}},
+        }
+        config_path = self.root / ".test-resource-lifecycle.json"
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        env = self.env()
+        env["TRL_NATIVE_TEST_PASSWORD"] = password
+        owner = subprocess.Popen(
+            [sys.executable, "-m", "trl", "run", "--config", str(config_path),
+             "--profile", "native", "--run-id", "initdb-window", "--",
+             sys.executable, "-c", "import time; time.sleep(60)"],
+            cwd=REPO_ROOT, env=env, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            deadline = time.monotonic() + 30
+
+            def registered() -> bool:
+                try:
+                    resources = json.loads(self.ledger_path("initdb-window").read_text())["resources"]
+                except (StopIteration, json.JSONDecodeError, OSError):
+                    return False
+                return any(
+                    item.get("kind") == "filesystem" and item.get("adapter") == "postgresql-native"
+                    for item in resources
+                )
+
+            while time.monotonic() < deadline:
+                if registered():
+                    break
+                time.sleep(.05)
+            else:
+                self.fail("the pgdata directory was not registered during the initdb window")
+        finally:
+            owner.kill()
+            owner.wait(timeout=10)
+            for stream in (owner.stdout, owner.stderr):
+                if stream is not None:
+                    stream.close()
+        outcomes = sweep_ledgers(
+            repository_id="trl-native", all_repos=False, immediate=True,
+            state_root=self.root / "state", current_host=stable_host_id(self.root / "state"),
+        )
+        self.assertEqual([o["result"] for o in outcomes], ["swept"])
+        leftovers = [
+            path for path in self.root.rglob("*") if path.is_file() and password.encode() in path.read_bytes()
+        ]
+        self.assertEqual(leftovers, [], "no file under the run tree may contain the password")
+        pgpw_files = [str(path) for path in self.root.rglob(".pgpw-*")]
+        self.assertEqual(pgpw_files, [], "no password file may exist at all")
+        data_dirs = [path for path in self.root.rglob("pgdata-*")]
+        self.assertEqual(data_dirs, [], "the recovery sweep must remove the registered data directory")
 
 
 @unittest.skipUnless(os.environ.get("TRL_DOCKER_INTEGRATION") == "1", "set TRL_DOCKER_INTEGRATION=1")
 @unittest.skipUnless(shutil.which("docker"), "requires docker on PATH")
 class NativeRootContainerTests(unittest.TestCase):
-    """Re-run the whole native suite as root inside a real container.
+    """Re-run the native suite as root inside a real container.
 
-    As root, TRL must pre-create the 0700 data directory, chown it (and the
-    pwfile) to the drop account and hand the server lifecycle to runuser.
-    This test installs python3 into a PostgreSQL toolchain image at start, so
-    it needs network access; it is opt-in via TRL_DOCKER_INTEGRATION=1. The
-    CNB root-container acceptance (POL-331) runs the same suite in its own
-    root image downstream.
+    As root, TRL must verify the state root is traversable by the drop
+    account, pre-create the 0700 data directory, chown it to the account and
+    hand the server lifecycle to runuser. These tests install python3 into a
+    PostgreSQL toolchain image at start, so they need network access; they are
+    opt-in via TRL_DOCKER_INTEGRATION=1. The CNB root-container acceptance
+    (POL-331) runs the same suite in its own root image downstream.
     """
 
     IMAGE = os.environ.get("TRL_ROOT_CONTAINER_IMAGE", "postgres:16-bookworm")
 
-    def test_native_suite_passes_as_root_in_a_container(self):
+    def _run_root_container(self, body: str) -> tuple[int, str]:
         script = (
             "set -e\n"
             # Transient mirror failures (502s) are common enough to retry,
@@ -475,8 +540,7 @@ class NativeRootContainerTests(unittest.TestCase):
             "command -v python3 > /dev/null\n"
             "mkdir /work && tar -C /src --exclude=.git -cf - . | tar -C /work -xf -\n"
             "cd /work\n"
-            'python3 -m unittest discover -s tests -p "test_native_postgres.py" -v 2>&1 | tee /work/root-e2e.log\n'
-            'grep -q "OK (" /work/root-e2e.log\n'
+            + body
         )
         name = f"trl-root-e2e-{os.getpid()}"
         try:
@@ -495,11 +559,41 @@ class NativeRootContainerTests(unittest.TestCase):
             ).stdout
         finally:
             subprocess.run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-        self.assertEqual(
-            result.returncode, 0,
-            (result.stdout or "")[-4000:] + (result.stderr or "")[-4000:] + logs[-2000:],
+        return result.returncode, (result.stdout or "") + logs
+
+    def test_native_suite_passes_as_root_in_a_container(self):
+        body = (
+            'python3 -m unittest discover -s tests -p "test_native_postgres.py" -v 2>&1 | tee /work/root-e2e.log\n'
+            'grep -q "OK (" /work/root-e2e.log\n'
         )
+        returncode, logs = self._run_root_container(body)
+        self.assertEqual(returncode, 0, logs[-4000:])
         self.assertIn("OK (", logs, f"container log had {len(logs)} bytes; last: {logs[-1500:]!r}")
+
+    def test_stock_root_without_a_traversable_state_home_fails_closed(self):
+        # Stock root images keep HOME=/root at 0700. Without XDG_STATE_HOME the
+        # preparation must fail with the actionable traversal error instead of
+        # initdb's bare Permission denied (and before initdb ever runs).
+        config = json.dumps({
+            "policy_version": 1, "repository_id": "trl-native",
+            "profiles": {"native": {"resources": {"postgresql": [native_entry()]}}},
+        })
+        body = (
+            f"printf '%s\\n' '{config}' > cfg.json\n"
+            "set +e\n"
+            "python3 -m trl run --config cfg.json --profile native --run-id stock-root -- true 2>stderr.txt\n"
+            'echo "RC:$?"\n'
+            "cat stderr.txt\n"
+            'grep -q "XDG_STATE_HOME" stderr.txt && echo ACTIONABLE || echo NOT-ACTIONABLE\n'
+            'grep -q "traversable" stderr.txt && echo TRAVERSABLE-MSG || echo NO-TRAVERSABLE-MSG\n'
+            'grep -qi "initdb" stderr.txt && echo INITDB-NOISE || echo NO-INITDB\n'
+        )
+        returncode, logs = self._run_root_container(body)
+        self.assertEqual(returncode, 0, logs[-4000:])
+        self.assertIn("RC:70", logs, f"exit code missing in: {logs[-1500:]!r}")
+        self.assertIn("ACTIONABLE", logs)
+        self.assertIn("TRAVERSABLE-MSG", logs)
+        self.assertIn("NO-INITDB", logs, "the traversal error must fire before initdb is invoked")
 
 
 class NativeLedgerContractTests(unittest.TestCase):
@@ -530,10 +624,13 @@ class NativeLedgerContractTests(unittest.TestCase):
             raise AssertionError(f"unexpected command: {argv}")
 
         real_popen = subprocess.Popen
+        spawned_children: list[subprocess.Popen] = []
 
         def fake_popen(argv, **kwargs):
             spawned_ports.append(argv[argv.index("-p") + 1])
-            return real_popen([sys.executable, "-c", "import time; time.sleep(0)"], start_new_session=True)
+            child = real_popen([sys.executable, "-c", "import time; time.sleep(0)"], start_new_session=True)
+            spawned_children.append(child)
+            return child
 
         with tempfile.TemporaryDirectory() as raw, patch(
             "trl.core.process_birth", return_value=f"v2:{'a' * 64}",
@@ -542,6 +639,12 @@ class NativeLedgerContractTests(unittest.TestCase):
             lifecycle = Lifecycle(config, "test", root, "ledger-contract", root / "state", command_runner=respond)
             lifecycle.prepare()
             code, report = lifecycle.cleanup(0, None)
+            for child in spawned_children:  # test hygiene: reap the stand-in server
+                try:
+                    child.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=10)
         port = int(spawned_ports[0])
         data_dir = root / "state/test-resource-lifecycle/runs/example/ledger-contract" / lifecycle.nonce / "pgdata-db"
         self.assertIn(f"CREATE DATABASE {entry['database']};", single_sql[0])

@@ -297,7 +297,7 @@ def _validate_resource(kind: str, entry: Any, label: str) -> None:
             for key, value in settings.items():
                 if not isinstance(key, str) or not PG_SETTING_KEY_RE.fullmatch(key):
                     raise ValueError(f"{label}.settings keys must be lowercase PostgreSQL parameter names")
-                if not isinstance(value, str) or not PG_SETTING_VALUE_RE.fullmatch(value):
+                if not isinstance(value, str) or not PG_SETTING_VALUE_RE.fullmatch(value) or ".." in value:
                     raise ValueError(f"{label}.settings values must match the safe parameter grammar")
             if mode == "native":
                 reserved = sorted(set(settings) & NATIVE_RESERVED_SETTINGS)
@@ -420,12 +420,13 @@ class Lifecycle:
         self.paths.write("run-context.json", self.context)
         self.paths.write("resource-ledger.json", self.ledger)
 
-    def add_resource(self, kind: str, resource_id: str, name: str, extra: dict[str, Any] | None = None) -> None:
+    def add_resource(self, kind: str, resource_id: str, name: str, extra: dict[str, Any] | None = None) -> dict[str, Any]:
         item = {"kind": kind, "id": resource_id, "name": name, "state": "created", "created_at": utc_now()}
         if extra:
             item.update(extra)
         self.ledger["resources"].append(item)
         self.persist()
+        return item
 
     def recover_repo(self) -> list[dict[str, Any]]:
         return sweep_ledgers(
@@ -539,34 +540,43 @@ class Lifecycle:
         port = self._free_tcp_port()
         account = self._native_account(native_user)
         if account is not None:
-            # As root, initdb cannot create the data directory through the
-            # privilege drop (the run directory belongs to root): pre-create it
-            # (0700) and hand it to the target account. Only the data directory
-            # is chowned - the run directory holds the ledger and ownership
+            # As root, the dropped account must be able to traverse from the
+            # filesystem root down to the data directory: a stock root
+            # container keeps HOME=/root at 0700 and would otherwise make
+            # initdb fail with a bare Permission denied.
+            self._assert_state_root_traversable(data_dir.parent, native_user, account)
+            # initdb cannot create the data directory through the privilege
+            # drop (the run directory belongs to root): pre-create it (0700)
+            # and hand it to the target account. Only the data directory is
+            # chowned - the run directory holds the ledger and ownership
             # markers and must keep its owner.
-            data_dir.mkdir(parents=True, mode=0o700)
+            data_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
             os.chown(data_dir, account.pw_uid, account.pw_gid)
-        # A Unix socket would be a passwordless local superuser entry point and
-        # survive a SIGKILLed server in /tmp, so local trust is dropped in
-        # favour of scram-sha-256 and the server never creates a socket.
-        password_file = self.paths.global_dir / f".pgpw-{entry['name']}"
-        fd = os.open(password_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(password + "\n")
-        if account is not None:
-            os.chown(password_file, account.pw_uid, account.pw_gid)
-        try:
-            # initdb requires a superuser password once local authentication is
-            # not trust; the password travels only through this 0600 file.
-            initdb_argv = [
-                binaries["initdb"], "--pgdata", str(data_dir), "--username", entry["username"],
-                "--encoding", "UTF8", "--no-locale",
-                "--auth-local", "scram-sha-256", "--auth-host", "scram-sha-256",
-                "--pwfile", str(password_file),
-            ]
-            self.runner(self._unprivileged_argv(initdb_argv, native_user), cwd=self.workdir, env=self.environment, timeout=120)
-        finally:
-            password_file.unlink(missing_ok=True)
+        else:
+            data_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        # The directory is registered before initdb runs, with the marker
+        # outside it (initdb requires an empty directory): a bootstrap failure
+        # then leaves a ledger-tracked, removable directory instead of an
+        # untracked one. Once the bootstrap has finished the marker moves
+        # inside and the ledger entry is updated.
+        pending_marker = self.paths.global_dir / f".trl-owner-pending-{entry['name']}.json"
+        atomic_json(pending_marker, self.context)
+        extra = {
+            "adapter": "postgresql-native", "port": port, "data_dir": str(data_dir),
+            "native_user": native_user,
+        }
+        filesystem_entry = self.add_resource("filesystem", str(data_dir), entry["name"], {"marker": str(pending_marker), **extra})
+        # The server never creates a Unix socket (a socket would be a
+        # passwordless local superuser entry point and would survive a
+        # SIGKILLed server in /tmp), so local authentication can stay at its
+        # default and no password file is needed: the password travels only
+        # through the --single stdin below and ends up in pg_authid as a scram
+        # verifier, never in plaintext on disk.
+        initdb_argv = [
+            binaries["initdb"], "--pgdata", str(data_dir), "--username", entry["username"],
+            "--encoding", "UTF8", "--no-locale", "--auth-host", "scram-sha-256",
+        ]
+        self.runner(self._unprivileged_argv(initdb_argv, native_user), cwd=self.workdir, env=self.environment, timeout=120)
         create_sql = (
             f"CREATE DATABASE {entry['database']};\n"
             f"ALTER USER {entry['username']} WITH PASSWORD {_sql_literal(password)};\n"
@@ -576,12 +586,9 @@ class Lifecycle:
             cwd=self.workdir, env=self.environment, timeout=60, input=create_sql,
         )
         marker = data_dir / ".trl-owner.json"
-        atomic_json(marker, self.context)
-        extra = {
-            "adapter": "postgresql-native", "port": port, "data_dir": str(data_dir),
-            "native_user": native_user,
-        }
-        self.add_resource("filesystem", str(data_dir), entry["name"], {"marker": str(marker), **extra})
+        os.replace(pending_marker, marker)
+        filesystem_entry["marker"] = str(marker)
+        self.persist()
         log_path = self.paths.global_dir / (entry["name"] + ".postgresql-native.log")
         fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         server_argv = [
@@ -644,46 +651,24 @@ class Lifecycle:
                     raise RuntimeError("managed PostgreSQL readiness timed out")
                 time.sleep(.5)
         except BaseException:
-            self._kill_native_startup(process, data_dir)
+            kill_native_startup(process, data_dir)
             raise
         url = f"postgresql://{entry['username']}:{password}@127.0.0.1:{port}/{entry['database']}"
         self.environment[entry["inject_url_env"]] = url
 
-    def _kill_native_startup(self, process: subprocess.Popen[Any] | None, data_dir: Path) -> None:
-        """Kill the whole server tree after a failed native startup.
-
-        The Popen handle may only name the privilege-dropping launcher: with
-        runuser and setpriv the server stays in this process group, but the
-        util-linux su fallback moves it into a session of its own. The group is
-        killed first, and the postmaster.pid of this run's own data directory
-        then serves as the backstop for a server the group kill cannot reach.
-        """
-        if process is None:
-            return
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-        try:
-            process.wait(timeout=10)
-        except (subprocess.TimeoutExpired, ValueError):
-            pass
-        try:
-            recorded = int((data_dir / "postmaster.pid").read_text(encoding="utf-8").split("\n", 1)[0])
-        except (OSError, ValueError):
-            return
-        if process_is_gone(recorded):
-            return
-        # The recorded pid is written by the server we just started in this
-        # run's own data directory; a leftover file would name a pid that is
-        # already gone (checked above) or was recycled in the seconds since.
-        try:
-            os.kill(recorded, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            return
-        until = time.monotonic() + 5
-        while time.monotonic() < until and not process_is_gone(recorded):
-            time.sleep(.05)
+    def _assert_state_root_traversable(self, start: Path, user: str, account: pwd.struct_passwd) -> None:
+        # A stock root container keeps HOME=/root at 0700: the privilege-dropped
+        # account could never reach a pgdata below it. Fail closed with an
+        # actionable error instead of initdb's bare Permission denied.
+        for candidate in (start, *start.parents):
+            st = os.stat(candidate, follow_symlinks=False)
+            if st.st_mode & 0o001 or (st.st_gid == account.pw_gid and st.st_mode & 0o010):
+                continue
+            raise RuntimeError(
+                f"native PostgreSQL mode as root requires a state root traversable by the {user!r} account, "
+                f"but {candidate} is not executable by it. Point XDG_STATE_HOME at a world-traversable "
+                f"directory (for example XDG_STATE_HOME=/var/lib/trl-state with mode 0755) and rerun."
+            )
 
     def _native_account(self, user: str) -> pwd.struct_passwd | None:
         # PostgreSQL refuses to run as root; when TRL itself is root, the whole
@@ -939,6 +924,54 @@ def process_is_gone(pid: int) -> bool:
     return False
 
 
+def kill_native_startup(process: subprocess.Popen[Any] | None, data_dir: Path) -> None:
+    """Kill the whole server tree after a failed native startup.
+
+    The Popen handle may only name the privilege-dropping launcher: with
+    runuser and setpriv the server stays in this process group, but the
+    util-linux su fallback moves it into a session of its own. The group is
+    killed first, and the postmaster.pid of this run's own data directory
+    then serves as the backstop for a server the group kill cannot reach.
+    """
+    if process is None:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        process.wait(timeout=10)
+    except (subprocess.TimeoutExpired, ValueError):
+        pass
+    try:
+        lines = (data_dir / "postmaster.pid").read_text(encoding="utf-8").split("\n")
+        recorded = int(lines[0])
+    except (OSError, ValueError, IndexError):
+        return
+    if recorded <= 0:
+        return
+    try:
+        started = int(lines[2])
+    except (ValueError, IndexError):
+        started = None
+    if started is not None and abs(time.time() - started) > 600:
+        # Line 3 carries the postmaster start time as an epoch timestamp. A
+        # file naming a postmaster from long ago can only be stale, and its
+        # pid may have been recycled: the backstop stands down.
+        return
+    if process_is_gone(recorded):
+        return
+    # The recorded pid is written by the server we just started in this run's
+    # own (fresh) data directory, so a live pid there is this run's server.
+    try:
+        os.kill(recorded, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        return
+    until = time.monotonic() + 5
+    while time.monotonic() < until and not process_is_gone(recorded):
+        time.sleep(.05)
+
+
 def cleanup_ledger_resource(
     item: dict[str, Any], context: dict[str, Any], deadline: float,
     runner: Callable[..., subprocess.CompletedProcess[str]] = command,
@@ -1091,7 +1124,8 @@ def sweep_ledgers(
         # so there is nothing this host could clean: skip without any Docker
         # probe. Session ledgers keep their dedicated close/recovery path.
         if context.get("lifecycle_mode") != "session" and all(
-            item.get("state") in TERMINAL_RESOURCE_STATES for item in resources
+            isinstance(item.get("state"), str) and item.get("state") in TERMINAL_RESOURCE_STATES
+            for item in resources
         ):
             outcomes.append({"ledger": str(ledger_path), "result": "already_swept"})
             continue

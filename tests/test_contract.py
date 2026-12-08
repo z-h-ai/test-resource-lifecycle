@@ -38,10 +38,12 @@ class ContractTests(unittest.TestCase):
         value["profiles"]["unit"]["resources"] = {"postgresql": [entry]}
         return value
 
-    def test_postgresql_settings_are_accepted(self):
+    def test_postgresql_settings_mode_and_native_user_are_accepted(self):
         validate_config(self.postgresql(settings={"fsync": "off", "synchronous_commit": "off", "full_page_writes": "off"}), "unit")
         validate_config(self.postgresql(settings={"autovacuum.naptime": "1"}), "unit")
         validate_config(self.postgresql(settings={"shared_buffers": "128MB"}), "unit")
+        validate_config(self.postgresql(mode="native"), "unit")
+        validate_config(self.postgresql(mode="native", native_user="pgtest"), "unit")
 
     def test_invalid_settings_keys_are_rejected(self):
         for key in ("fsync; drop", "Fsync", "-fsync", "fsync drop", ""):
@@ -61,6 +63,14 @@ class ContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "safe parameter grammar"):
             validate_config(self.postgresql(settings={"fsync": 1}), "unit")
 
+    def test_unknown_mode_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "mode must be"):
+            validate_config(self.postgresql(mode="podman"), "unit")
+
+    def test_invalid_native_user_is_rejected(self):
+        for user in ("postgres; rm", "-bad", "Postgres", "a b", ""):
+            with self.subTest(user=user), self.assertRaisesRegex(ValueError, "native_user"):
+                validate_config(self.postgresql(native_user=user), "unit")
 
     def test_labels_are_complete(self):
         context = {"repository_id": "r", "run_id": "x", "execution_nonce": "n", "host_id": "h", "docker_context": "d"}

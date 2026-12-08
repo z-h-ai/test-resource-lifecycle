@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import platform
+import shutil
 import signal
 import subprocess
 import sys
@@ -152,6 +153,13 @@ def doctor_command(_args: argparse.Namespace) -> int:
         checks["compose"] = "failed"
         checks["compose_error"] = str(exc)
         failed = True
+    # Native PostgreSQL mode is an optional capability: report its availability
+    # without turning a missing toolchain into a failed environment.
+    native_binaries = {name: shutil.which(name) for name in ("initdb", "postgres", "pg_isready")}
+    checks["native_postgres"] = {
+        "available": all(native_binaries.values()),
+        **{name: str(path) if path else None for name, path in native_binaries.items()},
+    }
     _print(checks)
     return EXIT_INFRASTRUCTURE if failed else 0
 

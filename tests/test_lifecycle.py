@@ -138,10 +138,6 @@ class LifecycleTests(unittest.TestCase):
         kill.assert_called_once_with(123, 0)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 def dead_owner():
     return {"pid": 999999, "host_id": "h", "process_birth": f"v2:{'a' * 64}"}
 
@@ -362,3 +358,219 @@ class PostgresSettingsTests(unittest.TestCase):
         argv = self.docker_run_argv(lifecycle)
         image = "postgres:16-alpine"
         self.assertEqual(argv.index(image), len(argv) - 1)
+
+
+NATIVE_BINARIES = {"initdb": "/usr/bin/initdb", "postgres": "/usr/bin/postgres", "pg_isready": "/usr/bin/pg_isready"}
+
+
+class NativePostgresMockTests(unittest.TestCase):
+    def config(self, entry):
+        return {
+            "policy_version": 1, "repository_id": "example",
+            "profiles": {"test": {"resources": {"postgresql": [entry]}}},
+        }
+
+    def entry(self, **extra):
+        base = {
+            "name": "db", "database": "example_test", "username": "test",
+            "password_env": "PW", "inject_url_env": "DATABASE_URL", "mode": "native",
+        }
+        base.update(extra)
+        return base
+
+    def prepare(self, root: Path, entry, *, runner=None):
+        runner = runner or self.runner_mock()
+        fake_process = Mock(pid=4242)
+        fake_process.poll = Mock(return_value=None)
+        with patch("trl.core.process_birth", return_value=f"v2:{'a' * 64}"), patch(
+            "trl.core.shutil.which", side_effect=lambda name: NATIVE_BINARIES.get(name),
+        ), patch("trl.core.os.geteuid", return_value=501), patch(
+            "trl.core.subprocess.Popen", return_value=fake_process,
+        ) as popen:
+            lifecycle = Lifecycle(self.config(entry), "test", root, "run-native", root / "state", command_runner=runner)
+            lifecycle.prepare()
+        return lifecycle, popen, fake_process
+
+    def runner_mock(self):
+        runner = Mock()
+
+        def respond(argv, **kwargs):
+            joined = " ".join(argv)
+            if NATIVE_BINARIES["initdb"] in joined:
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if NATIVE_BINARIES["postgres"] in joined:
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if NATIVE_BINARIES["pg_isready"] in joined:
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            raise AssertionError(f"unexpected command: {argv}")
+
+        runner.side_effect = respond
+        return runner
+
+    def calls_for(self, runner, binary):
+        return [call for call in runner.call_args_list if call.args[0][0] == binary]
+
+    def test_native_prepare_uses_initdb_single_user_and_registers_both_resources(self):
+        entry = self.entry(settings={"fsync": "off"})
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            runner = self.runner_mock()
+            lifecycle, popen, fake_process = self.prepare(root, entry, runner=runner)
+            data_dir = lifecycle.paths.global_dir / "pgdata-db"
+            initdb_calls = self.calls_for(runner, NATIVE_BINARIES["initdb"])
+            self.assertEqual(len(initdb_calls), 1)
+            self.assertEqual(initdb_calls[0].args[0], [
+                "/usr/bin/initdb", "--pgdata", str(data_dir), "--username", "test",
+                "--encoding", "UTF8", "--no-locale", "--auth-local", "trust",
+                "--auth-host", "scram-sha-256",
+            ])
+            single_calls = self.calls_for(runner, NATIVE_BINARIES["postgres"])
+            self.assertEqual(len(single_calls), 1)
+            self.assertEqual(single_calls[0].args[0], ["/usr/bin/postgres", "--single", "-D", str(data_dir), "postgres"])
+            sql = single_calls[0].kwargs["input"]
+            self.assertIn("CREATE DATABASE example_test;", sql)
+            self.assertIn("ALTER USER test WITH PASSWORD E'", sql)
+            isready_calls = self.calls_for(runner, NATIVE_BINARIES["pg_isready"])
+            self.assertEqual(isready_calls[0].args[0][:1], ["/usr/bin/pg_isready"])
+            self.assertEqual(popen.call_count, 1)
+            port = popen.call_args.args[0][popen.call_args.args[0].index("-p") + 1]
+            self.assertEqual(popen.call_args.args[0], [
+                "/usr/bin/postgres", "-D", str(data_dir),
+                "-h", "127.0.0.1", "-p", port, "-c", "fsync=off",
+            ])
+            self.assertEqual(popen.call_args.kwargs["start_new_session"], True)
+            resources = lifecycle.ledger["resources"]
+            self.assertEqual(resources[0]["kind"], "filesystem")
+            self.assertEqual(resources[0]["id"], str(data_dir))
+            self.assertEqual(resources[0]["adapter"], "postgresql-native")
+            self.assertEqual(resources[0]["port"], int(port))
+            self.assertEqual(resources[0]["data_dir"], str(data_dir))
+            self.assertEqual(resources[1]["kind"], "process")
+            self.assertEqual(resources[1]["id"], "4242")
+            self.assertEqual(resources[1]["adapter"], "postgresql-native")
+            self.assertEqual(resources[1]["port"], int(port))
+            self.assertEqual(resources[1]["data_dir"], str(data_dir))
+            self.assertTrue((data_dir / ".trl-owner.json").is_file())
+            self.assertEqual(
+                lifecycle.environment["DATABASE_URL"],
+                f"postgresql://test:{lifecycle.secrets[0]}@127.0.0.1:{port}/example_test",
+            )
+
+    def test_native_profile_does_not_require_docker(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            with patch("trl.core.docker_context_hash") as context_hash:
+                lifecycle, popen, fake_process = self.prepare(root, self.entry())
+            context_hash.assert_not_called()
+            self.assertEqual(lifecycle.docker_context, "none")
+            self.assertIsNone(lifecycle.docker_error)
+
+    def test_missing_binaries_fail_preparation_without_fallback(self):
+        runner = Mock()
+        with tempfile.TemporaryDirectory() as raw, patch(
+            "trl.core.process_birth", return_value="birth",
+        ), patch("trl.core.shutil.which", side_effect=lambda name: {"initdb": "/usr/bin/initdb"}.get(name)), patch(
+            "trl.core.os.geteuid", return_value=501,
+        ):
+            root = Path(raw)
+            lifecycle = Lifecycle(self.config(self.entry()), "test", root, "run-missing", root / "state", command_runner=runner)
+            with self.assertRaisesRegex(RuntimeError, "pg_isready, postgres"):
+                lifecycle.prepare()
+        runner.assert_not_called()
+
+    def test_root_requires_a_droppable_account(self):
+        runner = Mock()
+        with tempfile.TemporaryDirectory() as raw, patch(
+            "trl.core.process_birth", return_value="birth",
+        ), patch("trl.core.shutil.which", side_effect=lambda name: NATIVE_BINARIES.get(name)), patch(
+            "trl.core.os.geteuid", return_value=0,
+        ), patch("trl.core.pwd.getpwnam", side_effect=KeyError("postgres")):
+            root = Path(raw)
+            lifecycle = Lifecycle(self.config(self.entry()), "test", root, "run-root-user", root / "state", command_runner=runner)
+            with self.assertRaisesRegex(RuntimeError, "unprivileged user"):
+                lifecycle.prepare()
+        runner.assert_not_called()
+
+    def test_root_without_runuser_or_su_fails_preparation(self):
+        runner = Mock()
+        with tempfile.TemporaryDirectory() as raw, patch(
+            "trl.core.process_birth", return_value="birth",
+        ), patch(
+            "trl.core.shutil.which", side_effect=lambda name: NATIVE_BINARIES.get(name) if name in NATIVE_BINARIES else None,
+        ), patch("trl.core.os.geteuid", return_value=0), patch("trl.core.pwd.getpwnam"):
+            root = Path(raw)
+            lifecycle = Lifecycle(self.config(self.entry()), "test", root, "run-root-missing", root / "state", command_runner=runner)
+            with self.assertRaisesRegex(RuntimeError, "runuser or su"):
+                lifecycle.prepare()
+        runner.assert_not_called()
+
+    def test_root_spawns_every_command_through_runuser(self):
+        runner = self.runner_mock()
+        with tempfile.TemporaryDirectory() as raw, patch(
+            "trl.core.process_birth", return_value=f"v2:{'a' * 64}",
+        ), patch("trl.core.os.geteuid", return_value=0), patch(
+            "trl.core.pwd.getpwnam", return_value=Mock(),
+        ), patch(
+            "trl.core.shutil.which", side_effect=lambda name: {"initdb": "/usr/bin/initdb", "postgres": "/usr/bin/postgres", "pg_isready": "/usr/bin/pg_isready", "runuser": "/usr/sbin/runuser"}.get(name),
+        ), patch("trl.core.subprocess.Popen") as popen:
+            fake_process = popen.return_value
+            fake_process.pid = 4242
+            fake_process.poll = Mock(return_value=None)
+            root = Path(raw)
+            lifecycle = Lifecycle(self.config(self.entry()), "test", root, "run-root", root / "state", command_runner=runner)
+            lifecycle.prepare()
+        for call in runner.call_args_list:
+            argv = call.args[0]
+            if any("pg_isready" in arg for arg in argv):
+                continue  # read-only readiness probe; a client needs no drop
+            self.assertEqual(argv[:4], ["/usr/sbin/runuser", "-u", "postgres", "--"], argv)
+        spawn_argv = popen.call_args.args[0]
+        self.assertEqual(spawn_argv[:4], ["/usr/sbin/runuser", "-u", "postgres", "--"])
+        self.assertEqual(spawn_argv[4], "/usr/bin/postgres")
+
+    def test_root_falls_back_to_su_with_quoted_argv(self):
+        runner = self.runner_mock()
+        with tempfile.TemporaryDirectory() as raw, patch(
+            "trl.core.process_birth", return_value=f"v2:{'a' * 64}",
+        ), patch("trl.core.os.geteuid", return_value=0), patch(
+            "trl.core.pwd.getpwnam", return_value=Mock(),
+        ), patch(
+            "trl.core.shutil.which", side_effect=lambda name: {
+                **NATIVE_BINARIES, "su": "/bin/su",
+            }.get(name),
+        ), patch("trl.core.subprocess.Popen") as popen:
+            fake_process = popen.return_value
+            fake_process.pid = 4242
+            fake_process.poll = Mock(return_value=None)
+            root = Path(raw)
+            lifecycle = Lifecycle(self.config(self.entry(native_user="pg-test")), "test", root, "run-su", root / "state", command_runner=runner)
+            lifecycle.prepare()
+        spawn_argv = popen.call_args.args[0]
+        self.assertEqual(spawn_argv[:5], ["/bin/su", "-s", "/bin/sh", "pg-test", "-c"])
+        self.assertTrue(spawn_argv[5].startswith("exec /usr/bin/postgres "))
+
+    def test_native_resources_are_reclaimed_by_the_existing_cleanup_path(self):
+        entry = self.entry()
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            lifecycle, popen, fake_process = self.prepare(root, entry)
+            data_dir = root / "state/test-resource-lifecycle/runs/example/run-native" / lifecycle.nonce / "pgdata-db"
+            self.assertTrue(data_dir.is_dir())
+            fake_process.poll = Mock(return_value=0)
+            with patch("trl.core.os.kill") as kill, patch(
+                "trl.core.os.killpg",
+            ) as killpg, patch(
+                "trl.core.os.waitpid", side_effect=ChildProcessError(4242),
+            ), patch("trl.core.process_birth", return_value=f"v2:{'a' * 64}"):
+                kill.side_effect = [None, ProcessLookupError]
+                code, report = lifecycle.cleanup(0, None)
+            self.assertEqual(code, 0)
+            self.assertEqual(report["cleanup"]["status"], "passed")
+            killpg.assert_called_once_with(4242, signal.SIGTERM)
+            self.assertFalse(data_dir.exists())
+            states = {item["kind"]: item["state"] for item in lifecycle.ledger["resources"]}
+            self.assertEqual(states, {"process": "removed", "filesystem": "removed"})
+
+
+if __name__ == "__main__":
+    unittest.main()

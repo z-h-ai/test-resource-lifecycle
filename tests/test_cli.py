@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import argparse
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -8,6 +11,9 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+from trl.cli import doctor_command
 
 
 class CliIntegrationTests(unittest.TestCase):
@@ -144,6 +150,33 @@ class CliIntegrationTests(unittest.TestCase):
             else:
                 os.killpg(child_pid, 9)
                 self.fail("stale test process survived immediate same-repository recovery")
+
+
+class DoctorNativePostgresTests(unittest.TestCase):
+    def doctor(self, native_binaries):
+        buffer = io.StringIO()
+        with patch("trl.cli.stable_host_id", return_value="host"), patch(
+            "trl.cli.docker_context_hash", return_value="context",
+        ), patch("trl.cli.shutil.which", side_effect=lambda name: native_binaries.get(name)), patch(
+            "trl.cli.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "", ""),
+        ), contextlib.redirect_stdout(buffer):
+            code = doctor_command(argparse.Namespace())
+        return code, json.loads(buffer.getvalue())
+
+    def test_doctor_reports_native_availability(self):
+        binaries = {"initdb": "/usr/bin/initdb", "postgres": "/usr/bin/postgres", "pg_isready": "/usr/bin/pg_isready"}
+        code, checks = self.doctor(binaries)
+        self.assertEqual(code, 0)
+        self.assertTrue(checks["native_postgres"]["available"])
+        self.assertEqual(checks["native_postgres"]["initdb"], "/usr/bin/initdb")
+        self.assertEqual(checks["native_postgres"]["postgres"], "/usr/bin/postgres")
+        self.assertEqual(checks["native_postgres"]["pg_isready"], "/usr/bin/pg_isready")
+
+    def test_missing_native_binaries_are_reported_without_failing_the_environment(self):
+        code, checks = self.doctor({})
+        self.assertEqual(code, 0)
+        self.assertFalse(checks["native_postgres"]["available"])
+        self.assertIsNone(checks["native_postgres"]["initdb"])
 
 
 if __name__ == "__main__":

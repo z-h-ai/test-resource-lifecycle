@@ -4,8 +4,10 @@ import hashlib
 import json
 import os
 import platform
+import pwd
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import socket
@@ -37,6 +39,7 @@ SECRET_RE = re.compile(
 # appended verbatim to the server command line (`-c key=value`).
 PG_SETTING_KEY_RE = re.compile(r"^[a-z][a-z0-9_.]{0,62}$")
 PG_SETTING_VALUE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+/:%-]{0,127}$")
+POSIX_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 TERMINAL_RESOURCE_STATES = {"removed", "already_absent"}
 
 
@@ -158,10 +161,10 @@ class CommandError(RuntimeError):
 
 def command(
     argv: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None,
-    timeout: float = 30, check: bool = True,
+    timeout: float = 30, check: bool = True, input: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     result = subprocess.run(
-        argv, cwd=cwd, env=env, text=True, stdout=subprocess.PIPE,
+        argv, cwd=cwd, env=env, input=input, text=True, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, timeout=timeout, check=False,
     )
     if check and result.returncode:
@@ -176,6 +179,15 @@ def docker_context_hash() -> str:
         timeout=10,
     ).stdout.strip()
     return sha256_bytes(f"{shown}\n{inspected}".encode())[:24]
+
+
+def _sql_literal(value: str) -> str:
+    """Escape a value as a PostgreSQL E-string literal for single-user mode SQL."""
+    escaped = (
+        value.replace("\\", "\\\\").replace("'", "\\'")
+        .replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    )
+    return f"E'{escaped}'"
 
 
 def labels(context: dict[str, Any]) -> dict[str, str]:
@@ -256,7 +268,7 @@ def _validate_resource(kind: str, entry: Any, label: str) -> None:
     if not isinstance(name, str) or not ID_RE.fullmatch(name):
         raise ValueError(f"{label}.name must match the safe ID contract")
     if kind == "postgresql":
-        allowed = {"name", "image", "database", "username", "password_env", "inject_url_env", "settings"}
+        allowed = {"name", "image", "database", "username", "password_env", "inject_url_env", "settings", "mode", "native_user"}
         if set(entry) - allowed:
             raise ValueError(f"unknown {label} fields: {sorted(set(entry) - allowed)}")
         if not DB_RE.fullmatch(str(entry.get("database", ""))):
@@ -265,6 +277,12 @@ def _validate_resource(kind: str, entry: Any, label: str) -> None:
             raise ValueError(f"{label}.username is invalid")
         if not isinstance(entry.get("password_env"), str) or not isinstance(entry.get("inject_url_env"), str):
             raise ValueError(f"{label} requires password_env and inject_url_env")
+        mode = entry.get("mode", "docker")
+        if mode not in {"docker", "native"}:
+            raise ValueError(f"{label}.mode must be 'docker' or 'native'")
+        native_user = entry.get("native_user", "postgres")
+        if not isinstance(native_user, str) or not POSIX_USER_RE.fullmatch(native_user):
+            raise ValueError(f"{label}.native_user must be a POSIX user name")
         settings = entry.get("settings")
         if settings is not None:
             if not isinstance(settings, dict) or not settings:
@@ -376,7 +394,12 @@ class Lifecycle:
 
     def _needs_docker(self) -> bool:
         resources = self.profile.get("resources", {})
-        return bool(resources.get("postgresql") or resources.get("docker_compose"))
+        if resources.get("docker_compose"):
+            return True
+        for entry in resources.get("postgresql", []):
+            if entry.get("mode", "docker") != "native":
+                return True
+        return False
 
     def persist(self) -> None:
         if self.context.get('lifecycle_mode') == 'session':
@@ -446,6 +469,19 @@ class Lifecycle:
             password = secrets.token_urlsafe(24)
         self.secrets.append(password)
         self.environment[entry["password_env"]] = password
+        if entry.get("mode", "docker") == "native":
+            self._prepare_native_postgresql(entry, password)
+        else:
+            self._prepare_docker_postgresql(entry, password)
+
+    def _postgres_setting_args(self, entry: dict[str, Any]) -> list[str]:
+        settings = entry.get("settings") or {}
+        args: list[str] = []
+        for key in sorted(settings):
+            args.extend(["-c", f"{key}={settings[key]}"])
+        return args
+
+    def _prepare_docker_postgresql(self, entry: dict[str, Any], password: str) -> None:
         safe_name = re.sub(r"[^a-z0-9_.-]", "-", f"trl-{self.nonce[:16]}-{self.config['repository_id']}-{entry['name']}").lower()[:63]
         volume_name = f"{safe_name}-data"[:63]
         volume_id = self.runner(
@@ -480,12 +516,95 @@ class Lifecycle:
         url = f"postgresql://{entry['username']}:{password}@127.0.0.1:{port}/{entry['database']}"
         self.environment[entry["inject_url_env"]] = url
 
-    def _postgres_setting_args(self, entry: dict[str, Any]) -> list[str]:
-        settings = entry.get("settings") or {}
-        args: list[str] = []
-        for key in sorted(settings):
-            args.extend(["-c", f"{key}={settings[key]}"])
-        return args
+    def _prepare_native_postgresql(self, entry: dict[str, Any], password: str) -> None:
+        binaries = {name: shutil.which(name) for name in ("initdb", "postgres", "pg_isready")}
+        missing = sorted(name for name, path in binaries.items() if path is None)
+        if missing:
+            # Explicit failure at preparation time; there is no fallback to a
+            # shared or remote database.
+            raise RuntimeError(f"native PostgreSQL mode requires these binaries on PATH: {', '.join(missing)}")
+        native_user = entry.get("native_user", "postgres")
+        data_dir = self.paths.global_dir / f"pgdata-{entry['name']}"
+        port = self._free_tcp_port()
+        initdb_argv = [
+            binaries["initdb"], "--pgdata", str(data_dir), "--username", entry["username"],
+            "--encoding", "UTF8", "--no-locale",
+            "--auth-local", "trust", "--auth-host", "scram-sha-256",
+        ]
+        self.runner(self._unprivileged_argv(initdb_argv, native_user), cwd=self.workdir, env=self.environment, timeout=120)
+        create_sql = (
+            f"CREATE DATABASE {entry['database']};\n"
+            f"ALTER USER {entry['username']} WITH PASSWORD {_sql_literal(password)};\n"
+        )
+        self.runner(
+            self._unprivileged_argv([binaries["postgres"], "--single", "-D", str(data_dir), "postgres"], native_user),
+            cwd=self.workdir, env=self.environment, timeout=60, input=create_sql,
+        )
+        marker = data_dir / ".trl-owner.json"
+        atomic_json(marker, self.context)
+        extra = {
+            "adapter": "postgresql-native", "port": port, "data_dir": str(data_dir),
+            "native_user": native_user,
+        }
+        self.add_resource("filesystem", str(data_dir), entry["name"], {"marker": str(marker), **extra})
+        log_path = self.paths.global_dir / (entry["name"] + ".postgresql-native.log")
+        fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        server_argv = [
+            binaries["postgres"], "-D", str(data_dir),
+            "-h", "127.0.0.1", "-p", str(port),
+            *self._postgres_setting_args(entry),
+        ]
+        process: subprocess.Popen[Any] | None = None
+        try:
+            with os.fdopen(fd, "wb") as log:
+                process = subprocess.Popen(
+                    self._unprivileged_argv(server_argv, native_user),
+                    cwd=self.workdir, env=self.environment, stdin=subprocess.DEVNULL,
+                    stdout=log, stderr=log, start_new_session=True,
+                )
+            self.add_resource("process", str(process.pid), entry["name"], {"process_birth": process_birth(process.pid), **extra})
+            deadline = time.monotonic() + 60
+            while True:
+                if process.poll() is not None:
+                    raise RuntimeError(f"native PostgreSQL exited during startup: {entry['name']}")
+                ready = self.runner(
+                    [binaries["pg_isready"], "--host", "127.0.0.1", "--port", str(port),
+                     "--username", entry["username"], "--dbname", entry["database"]],
+                    cwd=self.workdir, timeout=10, check=False,
+                )
+                if ready.returncode == 0:
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("managed PostgreSQL readiness timed out")
+                time.sleep(.5)
+        except BaseException:
+            if process is not None and process.poll() is None:
+                process.kill(); process.wait()
+            raise
+        url = f"postgresql://{entry['username']}:{password}@127.0.0.1:{port}/{entry['database']}"
+        self.environment[entry["inject_url_env"]] = url
+
+    def _unprivileged_argv(self, argv: list[str], user: str) -> list[str]:
+        # PostgreSQL refuses to run as root; when TRL itself is root, hand the
+        # whole server lifecycle to a fixed non-privileged account.
+        if os.geteuid() != 0:
+            return argv
+        try:
+            pwd.getpwnam(user)
+        except KeyError as exc:
+            raise RuntimeError(f"native PostgreSQL mode requires an existing unprivileged user: {user}") from exc
+        runuser = shutil.which("runuser")
+        if runuser:
+            return [runuser, "-u", user, "--", *argv]
+        su_path = shutil.which("su")
+        if not su_path:
+            raise RuntimeError("native PostgreSQL mode as root requires runuser or su to drop privileges")
+        return [su_path, "-s", "/bin/sh", user, "-c", "exec " + shlex.join(argv)]
+
+    def _free_tcp_port(self) -> int:
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            return int(probe.getsockname()[1])
 
     def _prepare_compose(self, entry: dict[str, Any]) -> None:
         compose_file = (self.workdir / entry["file"]).resolve()

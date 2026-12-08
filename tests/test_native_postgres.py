@@ -1,0 +1,292 @@
+"""Real native-mode PostgreSQL runs: lifecycle, settings, and crash recovery.
+
+These tests start a managed PostgreSQL directly on this host without Docker and
+assert zero residue after normal exit, SIGTERM and owner SIGKILL recovery.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+NATIVE_BINARIES = ("initdb", "postgres", "pg_isready")
+BINARIES_PRESENT = all(shutil.which(name) for name in NATIVE_BINARIES)
+PSQL_PRESENT = bool(shutil.which("psql"))
+
+
+def native_entry(**extra):
+    entry = {
+        "name": "db", "database": "native_test", "username": "trl",
+        "password_env": "TRL_NATIVE_TEST_PASSWORD", "inject_url_env": "DATABASE_URL",
+        "mode": "native",
+    }
+    entry.update(extra)
+    return entry
+
+
+@unittest.skipUnless(BINARIES_PRESENT, "requires initdb/postgres/pg_isready on PATH")
+class NativePostgresIntegrationTests(unittest.TestCase):
+    def write_config(self, root: Path, entry=None):
+        config = {
+            "policy_version": 1,
+            "repository_id": "trl-native",
+            "profiles": {"native": {"resources": {"postgresql": [entry or native_entry()]}}},
+        }
+        config_path = root / ".test-resource-lifecycle.json"
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        return config_path
+
+    def run_dir(self, root: Path, run_id: str) -> Path:
+        return root / "state" / "test-resource-lifecycle" / "runs" / "trl-native" / run_id
+
+    def env_for(self, root: Path) -> dict[str, str]:
+        env = os.environ.copy()
+        env["XDG_STATE_HOME"] = str(root / "state")
+        return env
+
+    def trl_run(self, config_path: Path, env: dict[str, str], run_id: str, child: str, *extra, timeout=120):
+        return subprocess.run(
+            [sys.executable, "-m", "trl", "run", "--config", str(config_path),
+             "--profile", "native", "--run-id", run_id, "--", sys.executable, "-c", child, *extra],
+            cwd=REPO_ROOT, env=env, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, check=False,
+        )
+
+    def wait_for_postgres(self, root: Path, run_id: str, timeout: float = 60) -> int:
+        """Wait until the managed server accepts connections on its injected port.
+
+        postmaster.pid is not usable as a readiness signal: the initdb bootstrap
+        writes one transiently inside the data directory.
+        """
+        deadline = time.monotonic() + timeout
+        pg_isready = shutil.which("pg_isready")
+        while time.monotonic() < deadline:
+            for ledger in self.run_dir(root, run_id).glob("*/resource-ledger.json"):
+                for item in json.loads(ledger.read_text())["resources"]:
+                    port = item.get("port")
+                    if item.get("adapter") != "postgresql-native" or not isinstance(port, int):
+                        continue
+                    probe = subprocess.run(
+                        [pg_isready, "--host", "127.0.0.1", "--port", str(port)],
+                        text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+                    )
+                    if probe.returncode == 0:
+                        return port
+            time.sleep(.1)
+        self.fail("native PostgreSQL did not become ready in time")
+
+    def assert_no_native_residue(self, root: Path, run_id: str):
+        """Assert per-run zero residue from the ledger: PIDs gone, data dirs gone."""
+        for ledger in self.run_dir(root, run_id).glob("*/resource-ledger.json"):
+            for item in json.loads(ledger.read_text())["resources"]:
+                if item.get("kind") == "filesystem":
+                    self.assertFalse(Path(item["id"]).exists(), f"data directory survived: {item['id']}")
+                if item.get("kind") == "process" and item.get("adapter") == "postgresql-native":
+                    pid = int(item["id"])
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        continue
+                    self.fail(f"native PostgreSQL process {pid} survived run {run_id}")
+
+    def test_native_run_injects_url_without_docker(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            config_path = self.write_config(root)
+            env = self.env_for(root)
+            marker = root / "child.env"
+            child = (
+                "import os,socket,sys,urllib.parse; "
+                "u=urllib.parse.urlparse(os.environ['DATABASE_URL']); "
+                "assert u.hostname == '127.0.0.1'; "
+                "s=socket.create_connection((u.hostname,u.port),5); s.close(); "
+                "open(sys.argv[1],'w').write(os.environ['TRL_DOCKER_CONTEXT'])"
+            )
+            result = self.trl_run(config_path, env, "native-url", child, str(marker))
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertEqual(marker.read_text(), "none", "a native-only profile must not depend on Docker")
+            self.assert_no_native_residue(root, "native-url")
+
+    @unittest.skipUnless(PSQL_PRESENT, "requires psql on PATH")
+    def test_settings_apply_to_the_disposable_database(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            config_path = self.write_config(root, native_entry(settings={
+                "fsync": "off", "synchronous_commit": "off", "full_page_writes": "off",
+            }))
+            marker = root / "show.out"
+            child = (
+                "import os,subprocess,sys; "
+                "probe=subprocess.run(['psql','--dbname',os.environ['DATABASE_URL'],'--tuples-only',"
+                "'--no-align','--command','SHOW fsync'],text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE); "
+                "open(sys.argv[1],'w').write(probe.stdout.strip()+'|'+probe.stderr.strip())"
+            )
+            result = self.trl_run(config_path, self.env_for(root), "native-settings", child, str(marker))
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            output = marker.read_text()
+            self.assertEqual(output.split("|")[0], "off", f"SHOW fsync returned: {output}")
+
+    def test_sigterm_reaps_the_server_and_the_data_directory(self):
+        # The SIGTERM is sent by the shell that owns the trl process, exactly as
+        # a CI job or supervisor would; stdout is redirected to files so no
+        # orphaned descendant can hold a pipe open.
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            config_path = self.write_config(root)
+            env = self.env_for(root)
+            out_file, rc_file, gate = root / "trl.out", root / "trl.rc", root / "sigterm.gate"
+            progress = root / "orchestrator.progress"
+            script = (
+                f'{sys.executable} -m trl run --config {config_path} --profile native '
+                f'--run-id native-term -- {sys.executable} -c "import time; time.sleep(120)" '
+                f'> {out_file} 2> {root / "trl.err"} &\n'
+                'pid=$!\n'
+                f'while [ ! -f {gate} ]; do sleep 0.1; done\n'
+                f'echo gate-seen > {progress}\n'
+                # Repeat SIGTERM until the run exits: some sandboxes drop the
+                # first catchable signal sent across the process tree.
+                'n=0\n'
+                'while kill -0 $pid 2>/dev/null && [ $n -lt 100 ]; do\n'
+                '  kill -TERM $pid 2>/dev/null\n'
+                '  n=$((n+1))\n'
+                '  sleep 0.2\n'
+                'done\n'
+                f'echo signal-sent > {progress}\n'
+                'wait $pid\n'
+                f'echo $? > {rc_file}\n'
+            )
+            orchestrator = subprocess.Popen(
+                ["/bin/zsh", "-c", script], cwd=REPO_ROOT, env=env, text=True,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            try:
+                self.wait_for_postgres(root, "native-term")
+                gate.touch()
+                deadline = time.monotonic() + 60
+                while time.monotonic() < deadline and not rc_file.exists():
+                    time.sleep(.1)
+                if not rc_file.exists():
+                    ps = subprocess.run(["ps", "-Ao", "pid,ppid,pgid,stat,command"], text=True, stdout=subprocess.PIPE).stdout
+                    stuck = [l for l in ps.splitlines() if "native-term" in l or "pgdata-db" in l or "sleep(120)" in l]
+                    self.fail(
+                        f"trl run did not exit after SIGTERM; progress={progress.read_text() if progress.exists() else '(none)'}; "
+                        f"alive processes: {stuck}; stderr: {(root / 'trl.err').read_text()[:500]!r}"
+                    )
+                self.assertEqual(int(rc_file.read_text()), 128 + signal.SIGTERM)
+            finally:
+                if orchestrator.poll() is None:
+                    orchestrator.kill()
+                    orchestrator.wait(timeout=10)
+            report = json.loads(out_file.read_text())
+            self.assertEqual(report["cleanup"]["status"], "passed")
+            self.assertEqual(report["checks"]["signal"], signal.SIGTERM)
+            self.assert_no_native_residue(root, "native-term")
+
+    def test_sigkilled_owner_is_recovered_by_the_next_run(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            config_path = self.write_config(root)
+            env = self.env_for(root)
+            child = (
+                "import os,socket,time,urllib.parse; "
+                "u=urllib.parse.urlparse(os.environ['DATABASE_URL']); "
+                "deadline=time.monotonic()+30\n"
+                "while True:\n"
+                "    try:\n"
+                "        s=socket.create_connection((u.hostname,u.port),2); break\n"
+                "    except OSError:\n"
+                "        assert time.monotonic() < deadline\n"
+                "        time.sleep(.2)\n"
+                "time.sleep(120)"
+            )
+            owner = subprocess.Popen(
+                [sys.executable, "-m", "trl", "run", "--config", str(config_path),
+                 "--profile", "native", "--run-id", "native-kill", "--", sys.executable, "-c", child],
+                cwd=REPO_ROOT, env=env, text=True,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            try:
+                self.wait_for_postgres(root, "native-kill")
+                ledger_path = next(self.run_dir(root, "native-kill").glob("*/resource-ledger.json"))
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    resources = json.loads(ledger_path.read_text())["resources"]
+                    if any(item.get("adapter") == "postgresql-native" and item.get("kind") == "process" for item in resources):
+                        break
+                    time.sleep(.05)
+                else:
+                    self.fail("native resources were not durably recorded before the deadline")
+            finally:
+                owner.kill()
+                owner.wait(timeout=10)
+            recovered = self.trl_run(config_path, env, "native-recovery", "pass")
+            self.assertEqual(recovered.returncode, 0, recovered.stderr + recovered.stdout)
+            self.assert_no_native_residue(root, "native-kill")
+
+
+class NativeLedgerContractTests(unittest.TestCase):
+    """The native adapter must register cleanup-ready ledger entries (mocked server)."""
+
+    def test_native_ledger_records_process_and_filesystem_with_port_and_data_dir(self):
+        from trl.core import Lifecycle
+
+        entry = native_entry(settings={"fsync": "off"})
+        config = {
+            "policy_version": 1, "repository_id": "example",
+            "profiles": {"test": {"resources": {"postgresql": [entry]}}},
+        }
+        binaries = {name: shutil.which(name) for name in NATIVE_BINARIES}
+        spawned_ports: list[str] = []
+        single_sql: list[str] = []
+
+        def respond(argv, **kwargs):
+            if binaries["initdb"] in argv:
+                Path(argv[argv.index("--pgdata") + 1]).mkdir(parents=True)
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if binaries["postgres"] in argv and "--single" in argv:
+                single_sql.append(kwargs.get("input", ""))
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if binaries["pg_isready"] in argv:
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            raise AssertionError(f"unexpected command: {argv}")
+
+        real_popen = subprocess.Popen
+
+        def fake_popen(argv, **kwargs):
+            spawned_ports.append(argv[argv.index("-p") + 1])
+            return real_popen([sys.executable, "-c", "import time; time.sleep(0)"], start_new_session=True)
+
+        with tempfile.TemporaryDirectory() as raw, patch(
+            "trl.core.process_birth", return_value=f"v2:{'a' * 64}",
+        ), patch("trl.core.subprocess.Popen", side_effect=fake_popen):
+            root = Path(raw)
+            lifecycle = Lifecycle(config, "test", root, "ledger-contract", root / "state", command_runner=respond)
+            lifecycle.prepare()
+            code, report = lifecycle.cleanup(0, None)
+        port = int(spawned_ports[0])
+        data_dir = root / "state/test-resource-lifecycle/runs/example/ledger-contract" / lifecycle.nonce / "pgdata-db"
+        self.assertIn(f"CREATE DATABASE {entry['database']};", single_sql[0])
+        self.assertIn(f"ALTER USER {entry['username']} WITH PASSWORD", single_sql[0])
+        by_kind = {item["kind"]: item for item in lifecycle.ledger["resources"]}
+        self.assertEqual(by_kind["process"]["adapter"], "postgresql-native")
+        self.assertEqual(by_kind["process"]["port"], port)
+        self.assertEqual(by_kind["process"]["data_dir"], str(data_dir))
+        self.assertEqual(by_kind["filesystem"]["adapter"], "postgresql-native")
+        self.assertEqual(by_kind["filesystem"]["port"], port)
+        self.assertEqual(by_kind["filesystem"]["data_dir"], str(data_dir))
+        self.assertTrue(by_kind["filesystem"]["marker"].endswith(".trl-owner.json"))
+        self.assertEqual(code, 0)
+        self.assertEqual(report["cleanup"]["status"], "passed")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -102,13 +102,19 @@ def run_command(args: argparse.Namespace) -> int:
                 original_exit = None
     except Exception as exc:
         prepare_error = redact(exc, lifecycle.secrets if lifecycle else ())
+    if lifecycle is None:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        print(prepare_error, file=sys.stderr)
+        return EXIT_INFRASTRUCTURE
+    # Keep TRL's own handlers installed through cleanup: with the default
+    # disposition restored early, a repeated SIGTERM would kill the process
+    # mid-cleanup and lose the report and the terminal resource states.
+    try:
+        code, report = lifecycle.cleanup(original_exit, received_signal, prepare_error)
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
-    if lifecycle is None:
-        print(prepare_error, file=sys.stderr)
-        return EXIT_INFRASTRUCTURE
-    code, report = lifecycle.cleanup(original_exit, received_signal, prepare_error)
     _print(report)
     return code
 

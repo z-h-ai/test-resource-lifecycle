@@ -10,6 +10,16 @@ trl doctor
 trl sweeper install
 ```
 
+PostgreSQL resources support disposable-database server `settings` (for example
+turning `fsync` off for throwaway test databases) and a `mode: native` variant
+that starts a managed PostgreSQL directly on the host when no Docker daemon is
+available; see [`docs/configuration.md`](docs/configuration.md). `trl doctor`
+reports native-mode binary availability.
+
+Sweeping skips ledgers whose resources TRL itself already recorded as removed
+(`already_swept`), so repeat runs on a busy developer machine do not re-inspect
+settled Docker resources.
+
 Resources are removable only when the global ledger and the complete policy-v1 label/marker identity agree. Missing proof, a live owner, a foreign host or Docker context, and pre-existing unlabeled resources are preserved. The implementation never invokes a global Docker prune or guesses ownership from names or age.
 
 Process identities use a versioned, locale- and timezone-stable birth token. Ledgers written by older releases are treated as unverifiable while their owner PID is live and are preserved fail-closed.

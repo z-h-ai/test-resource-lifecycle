@@ -40,6 +40,10 @@ def native_entry(**extra):
 @unittest.skipUnless(BINARIES_PRESENT, "requires initdb/postgres/pg_isready on PATH")
 class NativePostgresIntegrationTests(unittest.TestCase):
     def write_config(self, root: Path, entry=None):
+        # A root run hands the server to the dropped account, which must be
+        # able to traverse the state root down to the (0700, account-owned)
+        # data directory - like a normal FHS state home on a real host.
+        root.chmod(0o755)
         config = {
             "policy_version": 1,
             "repository_id": "trl-native",
@@ -206,7 +210,7 @@ pathlib.Path(sys.argv[1]).write_text(json.dumps({
                 f'echo $? > {rc_file}\n'
             )
             orchestrator = subprocess.Popen(
-                ["/bin/zsh", "-c", script], cwd=REPO_ROOT, env=env, text=True,
+                [shutil.which("bash") or shutil.which("sh"), "-c", script], cwd=REPO_ROOT, env=env, text=True,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             try:
@@ -277,7 +281,17 @@ pathlib.Path(sys.argv[1]).write_text(json.dumps({
     def test_unclean_server_sigkill_leaves_zero_socket_residue(self):
         # SIGKILLing the server itself is the harsher case: postgres cannot
         # clean up after itself, so /tmp must stay clean by construction
-        # (no Unix socket was ever created).
+        # (no Unix socket was ever created). The kernel cannot reclaim the
+        # server's SysV shared memory either (macOS leaks it into the tiny
+        # SHMMNI pool), so segments created during this test are removed at
+        # the end.
+        def semaphore_and_shm_ids():
+            if not (shutil.which("ipcs") and shutil.which("ipcrm")):
+                return set()
+            out = subprocess.run(["ipcs", "-m", "-p"], text=True, stdout=subprocess.PIPE).stdout
+            return {line.split()[1] for line in out.splitlines() if line.startswith("m ")}
+
+        shm_before = semaphore_and_shm_ids()
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
             config_path = self.write_config(root)
@@ -331,6 +345,11 @@ pathlib.Path(sys.argv[1]).write_text(json.dumps({
             self.assertEqual(recovered.returncode, 0, recovered.stderr + recovered.stdout)
             self.assert_no_native_residue(root, "native-sig")
             self.assertEqual(glob.glob(f"/tmp/.s.PGSQL.{port}*"), [])
+        for segment in semaphore_and_shm_ids() - shm_before:
+            subprocess.run(
+                ["ipcrm", "-m", segment],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
 
 
 class NativeGateWindowTests(unittest.TestCase):
@@ -347,7 +366,11 @@ class NativeGateWindowTests(unittest.TestCase):
         self.root = Path(tmp.name)
         self.bin_dir = self.root / "bin"
         self.bin_dir.mkdir()
-        self.marker = self.root / "server-started"
+        # Under a root container the server runs as the dropped account, which
+        # must be able to traverse these directories and write the marker.
+        self.marker_dir = self.root / "started"
+        self.marker_dir.mkdir()
+        self.marker = self.marker_dir / "server-started"
         postgres_shim = self.bin_dir / "postgres"
         postgres_shim.write_text(
             "#!/bin/sh\n"
@@ -360,6 +383,9 @@ class NativeGateWindowTests(unittest.TestCase):
             (self.bin_dir / name).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         for shim in self.bin_dir.iterdir():
             shim.chmod(0o755)
+        self.root.chmod(0o755)
+        self.bin_dir.chmod(0o755)
+        self.marker_dir.chmod(0o777)
         config = {
             "policy_version": 1, "repository_id": "trl-native",
             "profiles": {"native": {"resources": {"postgresql": [native_entry()]}}},
@@ -424,6 +450,58 @@ class NativeGateWindowTests(unittest.TestCase):
         self.assertFalse(Path(data_dir).exists(), "the recovery sweep must remove the data directory")
 
 
+@unittest.skipUnless(os.environ.get("TRL_DOCKER_INTEGRATION") == "1", "set TRL_DOCKER_INTEGRATION=1")
+@unittest.skipUnless(shutil.which("docker"), "requires docker on PATH")
+class NativeRootContainerTests(unittest.TestCase):
+    """Re-run the whole native suite as root inside a real container.
+
+    As root, TRL must pre-create the 0700 data directory, chown it (and the
+    pwfile) to the drop account and hand the server lifecycle to runuser.
+    This test installs python3 into a PostgreSQL toolchain image at start, so
+    it needs network access; it is opt-in via TRL_DOCKER_INTEGRATION=1. The
+    CNB root-container acceptance (POL-331) runs the same suite in its own
+    root image downstream.
+    """
+
+    IMAGE = os.environ.get("TRL_ROOT_CONTAINER_IMAGE", "postgres:16-bookworm")
+
+    def test_native_suite_passes_as_root_in_a_container(self):
+        script = (
+            "set -e\n"
+            # Transient mirror failures (502s) are common enough to retry,
+            # both per-file (Acquire::Retries) and per-phase.
+            "for i in 1 2 3 4 5; do apt-get update -qq -o Acquire::Retries=6 && break || sleep 3; done\n"
+            "for i in 1 2 3 4 5; do apt-get install -y -qq -o Acquire::Retries=6 python3 > /dev/null 2>&1 && break || sleep 3; done\n"
+            "command -v python3 > /dev/null\n"
+            "mkdir /work && tar -C /src --exclude=.git -cf - . | tar -C /work -xf -\n"
+            "cd /work\n"
+            'python3 -m unittest discover -s tests -p "test_native_postgres.py" -v 2>&1 | tee /work/root-e2e.log\n'
+            'grep -q "OK (" /work/root-e2e.log\n'
+        )
+        name = f"trl-root-e2e-{os.getpid()}"
+        try:
+            result = subprocess.run(
+                ["docker", "run", "--name", name, "-v", f"{REPO_ROOT}:/src:ro",
+                 self.IMAGE, "/bin/sh", "-c", script],
+                cwd=REPO_ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                timeout=900, check=False,
+            )
+            # The attached stdout stream has been observed to come back empty
+            # under Docker Desktop load even when the script succeeded, so the
+            # verdict is read from the daemon-side log of the same container.
+            logs = subprocess.run(
+                ["docker", "logs", name], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                timeout=60, check=False,
+            ).stdout
+        finally:
+            subprocess.run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        self.assertEqual(
+            result.returncode, 0,
+            (result.stdout or "")[-4000:] + (result.stderr or "")[-4000:] + logs[-2000:],
+        )
+        self.assertIn("OK (", logs, f"container log had {len(logs)} bytes; last: {logs[-1500:]!r}")
+
+
 class NativeLedgerContractTests(unittest.TestCase):
     """The native adapter must register cleanup-ready ledger entries (mocked server)."""
 
@@ -441,7 +519,8 @@ class NativeLedgerContractTests(unittest.TestCase):
 
         def respond(argv, **kwargs):
             if binaries["initdb"] in argv:
-                Path(argv[argv.index("--pgdata") + 1]).mkdir(parents=True)
+                # As root, production has already pre-created the directory.
+                Path(argv[argv.index("--pgdata") + 1]).mkdir(parents=True, exist_ok=True)
                 return subprocess.CompletedProcess(argv, 0, "", "")
             if binaries["postgres"] in argv and "--single" in argv:
                 single_sql.append(kwargs.get("input", ""))

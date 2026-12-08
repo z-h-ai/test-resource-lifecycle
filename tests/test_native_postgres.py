@@ -8,6 +8,7 @@ from __future__ import annotations
 import glob
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -17,6 +18,8 @@ import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+from trl.core import stable_host_id, sweep_ledgers
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 NATIVE_BINARIES = ("initdb", "postgres", "pg_isready")
@@ -328,6 +331,97 @@ pathlib.Path(sys.argv[1]).write_text(json.dumps({
             self.assertEqual(recovered.returncode, 0, recovered.stderr + recovered.stdout)
             self.assert_no_native_residue(root, "native-sig")
             self.assertEqual(glob.glob(f"/tmp/.s.PGSQL.{port}*"), [])
+
+
+class NativeGateWindowTests(unittest.TestCase):
+    """The postgres process must not exec before the ledger names it.
+
+    Uses PATH shims instead of real PostgreSQL binaries so the gate window is
+    observable deterministically: the shim writes a marker only after the gate
+    released it, which by construction happens after the ledger persist.
+    """
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.bin_dir = self.root / "bin"
+        self.bin_dir.mkdir()
+        self.marker = self.root / "server-started"
+        postgres_shim = self.bin_dir / "postgres"
+        postgres_shim.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = "--single" ]; then exit 0; fi\n'
+            f"echo started > {shlex.quote(str(self.marker))}\n"
+            "sleep 120\n",
+            encoding="utf-8",
+        )
+        for name in ("initdb", "pg_isready"):
+            (self.bin_dir / name).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        for shim in self.bin_dir.iterdir():
+            shim.chmod(0o755)
+        config = {
+            "policy_version": 1, "repository_id": "trl-native",
+            "profiles": {"native": {"resources": {"postgresql": [native_entry()]}}},
+        }
+        self.config_path = self.root / ".test-resource-lifecycle.json"
+        self.config_path.write_text(json.dumps(config), encoding="utf-8")
+
+    def env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        env["PATH"] = f"{self.bin_dir}:{env['PATH']}"
+        env["XDG_STATE_HOME"] = str(self.root / "state")
+        return env
+
+    def ledger_path(self) -> Path:
+        return next((self.root / "state" / "test-resource-lifecycle" / "runs" / "trl-native" / "gate-window").glob("*/resource-ledger.json"))
+
+    def wait_for_server_exec(self, timeout: float = 30):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.marker.exists():
+                return
+            time.sleep(.05)
+        self.fail("the shimmed postgres never started")
+
+    def test_sigkilled_owner_is_recovered_and_the_execed_server_is_reaped(self):
+        owner = subprocess.Popen(
+            [sys.executable, "-m", "trl", "run", "--config", str(self.config_path),
+             "--profile", "native", "--run-id", "gate-window", "--",
+             sys.executable, "-c", "import time; time.sleep(20)"],
+            cwd=REPO_ROOT, env=self.env(), text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            self.wait_for_server_exec()
+            # Invariant: the ledger durably names the server before the gate
+            # could release it (the marker is written after exec).
+            resources = json.loads(self.ledger_path().read_text())["resources"]
+            process_items = [
+                item for item in resources
+                if item.get("kind") == "process" and item.get("adapter") == "postgresql-native"
+            ]
+            self.assertEqual(len(process_items), 1, "the process entry must exist before exec")
+            server_pid = int(process_items[0]["id"])
+        finally:
+            owner.kill()
+            owner.wait(timeout=10)
+        try:
+            os.kill(server_pid, 0)
+        except ProcessLookupError:
+            self.fail("the execed server died on its own; the window scenario did not happen")
+        outcomes = sweep_ledgers(
+            repository_id="trl-native", all_repos=False, immediate=True,
+            state_root=self.root / "state", current_host=stable_host_id(self.root / "state"),
+        )
+        self.assertEqual([o["result"] for o in outcomes], ["swept"])
+        with self.assertRaises(ProcessLookupError, msg="the recovery sweep must reap the execed server"):
+            os.kill(server_pid, 0)
+        data_dir = next(
+            item["id"] for item in json.loads(self.ledger_path().read_text())["resources"]
+            if item.get("kind") == "filesystem"
+        )
+        self.assertFalse(Path(data_dir).exists(), "the recovery sweep must remove the data directory")
 
 
 class NativeLedgerContractTests(unittest.TestCase):

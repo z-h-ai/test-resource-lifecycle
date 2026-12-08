@@ -436,8 +436,17 @@ class NativePostgresMockTests(unittest.TestCase):
             isready_calls = self.calls_for(runner, NATIVE_BINARIES["pg_isready"])
             self.assertEqual(isready_calls[0].args[0][:1], ["/usr/bin/pg_isready"])
             self.assertEqual(popen.call_count, 1)
-            port = popen.call_args.args[0][popen.call_args.args[0].index("-p") + 1]
-            self.assertEqual(popen.call_args.args[0], [
+            spawn_argv = popen.call_args.args[0]
+            port = spawn_argv[spawn_argv.index("-p") + 1]
+            # The server argv rides behind the gated python launcher.
+            self.assertEqual(spawn_argv[:2], [sys.executable, "-c"])
+            self.assertTrue(spawn_argv[2].startswith("import os,sys"))
+            self.assertTrue(spawn_argv[3].isdigit() and spawn_argv[4].isdigit())
+            self.assertEqual(
+                {str(filedes) for filedes in popen.call_args.kwargs["pass_fds"]},
+                {spawn_argv[3], spawn_argv[4]},
+            )
+            self.assertEqual(spawn_argv[5:], [
                 "/usr/bin/postgres", "-D", str(data_dir),
                 "-h", "127.0.0.1", "-p", port, "-c", "fsync=off",
                 "-c", "unix_socket_directories=",
@@ -581,6 +590,63 @@ class NativePostgresMockTests(unittest.TestCase):
         su_at = spawn_argv.index("/bin/su")
         self.assertEqual(spawn_argv[su_at:su_at + 5], ["/bin/su", "-s", "/bin/sh", "pg-test", "-c"])
         self.assertTrue(spawn_argv[su_at + 5].startswith("exec /usr/bin/postgres "))
+
+    def test_process_is_released_only_after_the_ledger_entry_is_durable(self):
+        # Replaces the exec target with a sleeper, but keeps the real gated
+        # python launcher, and inspects the world at the exact release write.
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            real_popen = subprocess.Popen
+            real_write = os.write
+            state = {}
+
+            def fake_popen(argv, **kwargs):
+                tail = [sys.executable, "-c", "import time\ntime.sleep(120)"]
+                spawned = real_popen(
+                    argv[:5] + tail, cwd=kwargs.get("cwd"), env=dict(kwargs.get("env") or {}),
+                    stdin=subprocess.DEVNULL, stdout=kwargs.get("stdout"),
+                    stderr=kwargs.get("stderr"), start_new_session=True,
+                    pass_fds=kwargs.get("pass_fds"),
+                )
+                state["pid"] = spawned.pid
+                return spawned
+
+            def gated_write(filedes, data):
+                state["release"] = data
+                ledger = json.loads(
+                    (lifecycle.paths.global_dir / "resource-ledger.json").read_text()
+                )
+                state["ledger_at_release"] = ledger["resources"]
+                # subprocess.run would re-enter the patched trl.core Popen.
+                probe = real_popen(
+                    ["ps", "-o", "command=", "-p", str(state["pid"])],
+                    text=True, stdout=subprocess.PIPE,
+                )
+                state["child_cmd"] = probe.communicate()[0].strip()
+                return real_write(filedes, data)
+
+            with patch(
+                "trl.core.process_birth", return_value=f"v2:{'a' * 64}",
+            ), patch(
+                "trl.core.shutil.which", side_effect=lambda name: NATIVE_BINARIES.get(name),
+            ), patch("trl.core.os.geteuid", return_value=501), patch(
+                "trl.core.subprocess.Popen", side_effect=fake_popen,
+            ), patch("trl.core.os.write", side_effect=gated_write):
+                lifecycle = Lifecycle(self.config(self.entry()), "test", root, "run-gate", root / "state", command_runner=self.runner_mock())
+                lifecycle.prepare()
+                self.assertEqual(state["release"], b"1")
+                self.assertIn(
+                    "process", [item["kind"] for item in state["ledger_at_release"]],
+                    "the ledger must already name the process at the release write",
+                )
+                self.assertIn("import os,sys", state["child_cmd"], "the release write must observe the un-exec'd gate")
+                self.assertNotIn(
+                    NATIVE_BINARIES["postgres"], state["child_cmd"],
+                    "the server must not exec before the ledger entry is durable",
+                )
+                code, report = lifecycle.cleanup(0, None)
+            self.assertEqual(code, 0)
+            self.assertEqual(report["cleanup"]["status"], "passed")
 
     def test_pwfile_is_0600_only_on_disk_and_never_on_a_command_line(self):
         observed = {}

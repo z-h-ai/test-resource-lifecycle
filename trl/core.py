@@ -590,15 +590,45 @@ class Lifecycle:
             *self._postgres_setting_args(entry),
             "-c", "unix_socket_directories=",
         ]
+        # The server must not exec before its ledger entry is durable: an owner
+        # death in between would orphan an unrecorded postgres. The same gated
+        # pipe as the services adapter holds the exec until the ledger is on
+        # disk, and an exec failure is acknowledged through the ack pipe.
+        read_fd, write_fd = os.pipe()
+        ack_read, ack_write = os.pipe()
+        gate = ("import os,sys\nfd=int(sys.argv[1]); ack=int(sys.argv[2])\n"
+                "os.set_inheritable(ack,False)\nready=os.read(fd,1); os.close(fd)\n"
+                "if ready != b'1': sys.exit(70)\n"
+                "try: os.execvpe(sys.argv[3],sys.argv[3:],os.environ)\n"
+                "except OSError: os.write(ack,b'failed'); sys.exit(70)\n")
         process: subprocess.Popen[Any] | None = None
         try:
-            with os.fdopen(fd, "wb") as log:
-                process = subprocess.Popen(
-                    self._unprivileged_argv(server_argv, native_user),
-                    cwd=self.workdir, env=self.environment, stdin=subprocess.DEVNULL,
-                    stdout=log, stderr=log, start_new_session=True,
-                )
-            self.add_resource("process", str(process.pid), entry["name"], {"process_birth": process_birth(process.pid), **extra})
+            try:
+                with os.fdopen(fd, "wb") as log:
+                    process = subprocess.Popen(
+                        [sys.executable, "-c", gate, str(read_fd), str(ack_write),
+                         *self._unprivileged_argv(server_argv, native_user)],
+                        cwd=self.workdir, env=self.environment, stdin=subprocess.DEVNULL,
+                        stdout=log, stderr=log, start_new_session=True,
+                        pass_fds=(read_fd, ack_write),
+                    )
+                os.close(read_fd); read_fd = None
+                os.close(ack_write); ack_write = None
+                self.add_resource("process", str(process.pid), entry["name"], {"process_birth": process_birth(process.pid), **extra})
+                try:
+                    os.write(write_fd, b"1")
+                except BrokenPipeError:
+                    # Nobody holds the read end anymore: the gate (and with it
+                    # the process) is already gone and the readiness loop
+                    # below reports the failed startup.
+                    pass
+                if os.read(ack_read, 16):
+                    raise OSError("native PostgreSQL executable could not start")
+            finally:
+                if read_fd is not None: os.close(read_fd)
+                os.close(write_fd)
+                os.close(ack_read)
+                if ack_write is not None: os.close(ack_write)
             deadline = time.monotonic() + 60
             while True:
                 if process.poll() is not None:
